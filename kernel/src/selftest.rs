@@ -2,8 +2,9 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 
-use crate::{arch, mm};
+use crate::{arch, mm, sched};
 
 pub fn run() {
     // Exception path: the breakpoint handler must return here.
@@ -28,6 +29,30 @@ pub fn run() {
     let t = arch::ticks();
     while arch::ticks() < t + 3 {
         arch::wait_for_interrupt();
+    }
+
+    // Threads. The spinner never yields, so it only finishes if the timer preempts it
+    // and lets the setter run.
+    static GO: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    sched::spawn(|| {
+        while !GO.load(SeqCst) {
+            core::hint::spin_loop();
+        }
+        DONE.fetch_add(1, SeqCst);
+    });
+    sched::spawn(|| {
+        GO.store(true, SeqCst);
+        DONE.fetch_add(1, SeqCst);
+    });
+    sched::spawn(|| {
+        for _ in 0..3 {
+            sched::yield_now();
+        }
+        DONE.fetch_add(1, SeqCst);
+    });
+    while DONE.load(SeqCst) < 3 {
+        sched::yield_now();
     }
 
     println!("selftest: ok");

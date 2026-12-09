@@ -53,7 +53,8 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _code: u64) -
 }
 
 extern "x86-interrupt" fn timer(_frame: InterruptStackFrame) {
-    apic::tick();
+    apic::tick(); // EOI first: the scheduler may switch away before this handler returns
+    crate::sched::tick();
 }
 
 extern "x86-interrupt" fn ignore(_frame: InterruptStackFrame) {}

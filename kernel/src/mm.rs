@@ -1,8 +1,8 @@
 //! Physical memory: a frame allocator over Limine's memory map, and the HHDM view of RAM.
 
+use crate::sync::IrqMutex;
 use limine::memmap::{Entry, MEMMAP_USABLE};
 use limine::request::{HhdmRequest, MemmapRequest};
-use spin::Mutex;
 
 pub const PAGE_SIZE: u64 = 4096;
 
@@ -36,7 +36,6 @@ pub fn usable_bytes() -> u64 {
 
 /// Freed frames form a LIFO list linked through the frames themselves, so tracking costs no memory.
 /// Untouched RAM is handed out by bumping through the memory map: boot cost is O(regions), not O(RAM).
-/// Must not be called from interrupt handlers (spinlock without IRQ masking).
 // shortcut: 4 KiB frames only; add a buddy allocator when DMA or huge pages need contiguous frames.
 struct Frames {
     free: Option<u64>,
@@ -44,7 +43,7 @@ struct Frames {
     next: u64,
 }
 
-static FRAMES: Mutex<Frames> = Mutex::new(Frames {
+static FRAMES: IrqMutex<Frames> = IrqMutex::new(Frames {
     free: None,
     region: 0,
     next: 0,

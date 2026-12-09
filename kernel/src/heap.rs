@@ -3,12 +3,12 @@
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
-use spin::mutex::SpinMutex;
 use talc::TalcLock;
 use talc::base::Talc;
 use talc::base::binning::Binning;
 use talc::source::Source;
 
+use crate::sync::RawIrqSpinlock;
 use crate::{arch, mm};
 
 const MIN_GROW: usize = 64 * 1024;
@@ -16,9 +16,8 @@ const MIN_GROW: usize = 64 * 1024;
 const MAX_SIZE: usize = 64 << 30;
 const PAGE: usize = mm::PAGE_SIZE as usize;
 
-// Must not allocate from interrupt handlers (spinlock without IRQ masking).
 #[global_allocator]
-static HEAP: TalcLock<SpinMutex<()>, Grow> = TalcLock::new(Grow { end: None, size: 0 });
+static HEAP: TalcLock<RawIrqSpinlock, Grow> = TalcLock::new(Grow { end: None, size: 0 });
 
 #[derive(Debug)]
 struct Grow {
