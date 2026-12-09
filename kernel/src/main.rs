@@ -9,9 +9,10 @@ use core::fmt::{self, Write};
 use limine::request::{BootloaderInfoRequest, BootloaderPerformanceRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
-// Defined before the modules so every module can use it.
+// Defined before the modules so every module can use it. Holds the lock for the whole line.
 macro_rules! println {
     ($($arg:tt)*) => {{
+        let _guard = $crate::SERIAL.lock();
         let _ = core::fmt::Write::write_fmt(&mut $crate::Serial, format_args!("{}\n", format_args!($($arg)*)));
     }};
 }
@@ -19,8 +20,10 @@ macro_rules! println {
 mod arch;
 mod heap;
 mod mm;
+mod sched;
 #[cfg(debug_assertions)]
 mod selftest;
+mod sync;
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -42,7 +45,9 @@ static BOOT_PERF: BootloaderPerformanceRequest = BootloaderPerformanceRequest::n
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 
-// shortcut: unlocked serial writer; lines from an interrupt handler can interleave. Add a lock before SMP.
+/// Serializes `println!` lines. The panic handler bypasses it so a panic can't deadlock on it.
+static SERIAL: sync::IrqMutex<()> = sync::IrqMutex::new(());
+
 struct Serial;
 
 impl Write for Serial {
@@ -79,20 +84,25 @@ extern "C" fn kmain() -> ! {
     }
     println!("mm: {} MiB usable", mm::usable_bytes() >> 20);
 
+    sched::init();
     arch::init();
 
-    #[cfg(debug_assertions)]
-    selftest::run();
-
-    // xtask's boot test waits for a line containing "kernel: init done".
-    println!("kernel: init done in {} us", arch::now_us() - t0);
+    // Like Linux's rest_init(): the rest of startup runs as a normal thread, because this
+    // thread is now the idle thread and only gets the CPU when nothing else is ready.
+    sched::spawn(move || {
+        #[cfg(debug_assertions)]
+        selftest::run();
+        // xtask's boot test waits for a line containing "kernel: init done".
+        println!("kernel: init done in {} us", arch::now_us() - t0);
+    });
     loop {
+        sched::yield_now();
         arch::wait_for_interrupt();
     }
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("kernel panic: {info}");
+    let _ = writeln!(Serial, "kernel panic: {info}");
     arch::halt()
 }

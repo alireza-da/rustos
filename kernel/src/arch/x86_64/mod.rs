@@ -3,10 +3,11 @@ mod gdt;
 mod idt;
 mod paging;
 
-use core::arch::asm;
+use core::arch::{asm, naked_asm};
 use core::sync::atomic::Ordering;
 
 use limine::request::TscFrequencyRequest;
+use x86_64::instructions::interrupts;
 use x86_64::registers::model_specific::{Efer, EferFlags};
 use x86_64::structures::paging::PageTableFlags as Flags;
 
@@ -56,7 +57,60 @@ pub fn early_init() {
 /// Needs the frame allocator: maps the local APIC, starts the timer, enables interrupts.
 pub fn init() {
     apic::init(tsc_hz());
-    x86_64::instructions::interrupts::enable();
+    interrupts::enable();
+}
+
+/// Disables interrupts; returns whether they were enabled.
+pub fn irq_save() -> bool {
+    let on = interrupts::are_enabled();
+    interrupts::disable();
+    on
+}
+
+pub fn irq_restore(on: bool) {
+    if on {
+        interrupts::enable();
+    }
+}
+
+/// Saves callee-saved registers on the current stack, stores its rsp in `*old`,
+/// then switches to the stack at `new` and returns into whatever it saved.
+#[unsafe(naked)]
+pub unsafe extern "C" fn switch_context(old: *mut usize, new: usize) {
+    naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov [rdi], rsp",
+        "mov rsp, rsi",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+    )
+}
+
+/// Lays out a new thread's stack so `switch_context` returns into `thread_trampoline`
+/// with `arg` in r12. Returns the initial stack pointer.
+pub fn init_thread_stack(top: usize, arg: usize) -> usize {
+    let top = top & !0xF;
+    // Popped by switch_context: r15, r14, r13, r12, rbx, rbp, then the return address.
+    // Leaves rsp 16-byte aligned at the trampoline, as the SysV ABI expects before a call.
+    let frame = (top - 7 * 8) as *mut [usize; 7];
+    let trampoline = thread_trampoline as *const () as usize;
+    unsafe { frame.write([0, 0, 0, arg, 0, 0, trampoline]) };
+    frame as usize
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn thread_trampoline() -> ! {
+    naked_asm!("mov rdi, r12", "call {start}", "ud2", start = sym crate::sched::thread_start)
 }
 
 pub fn putc(byte: u8) {
@@ -83,7 +137,7 @@ pub fn map_page(virt: usize, phys: u64) -> Result<(), &'static str> {
 }
 
 /// Timer ticks since `init()`, at `apic::HZ`.
-#[allow(dead_code)] // used by the debug selftest until the scheduler lands
+#[cfg_attr(not(debug_assertions), allow(dead_code))] // only the selftest reads it until sleep lands
 pub fn ticks() -> u64 {
     apic::TICKS.load(Ordering::Relaxed)
 }

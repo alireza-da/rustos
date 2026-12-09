@@ -1,0 +1,134 @@
+//! Preemptive round-robin scheduler for kernel threads (single CPU).
+//!
+//! The boot thread becomes the idle thread: it runs only when nothing else is ready.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::arch;
+use crate::sync::IrqMutex;
+
+// shortcut: stacks come from the heap with no guard page, so an overflow corrupts the heap silently; map stacks with guard pages once there is a kernel virtual allocator.
+const STACK_SIZE: usize = 64 * 1024;
+/// Timer ticks a thread runs before being preempted (10 ms at 1000 Hz).
+const TIME_SLICE: u64 = 10;
+const IDLE_ID: u64 = 0;
+
+struct Thread {
+    id: u64,
+    /// Saved stack pointer while switched out.
+    rsp: usize,
+    /// `None` for the idle thread, which runs on the bootloader's stack.
+    _stack: Option<Box<[MaybeUninit<u8>]>>,
+}
+
+/// Threads are boxed so their address is stable: `switch_context` writes the saved rsp
+/// after the lock is released, when the queues may already have reallocated.
+#[allow(clippy::vec_box)]
+struct Sched {
+    current: Option<Box<Thread>>,
+    ready: VecDeque<Box<Thread>>,
+    idle: Option<Box<Thread>>,
+    /// Exited threads; freed on the next switch, once they are no longer on the CPU.
+    dead: Vec<Box<Thread>>,
+    slice_left: u64,
+}
+
+static SCHED: IrqMutex<Sched> = IrqMutex::new(Sched {
+    current: None,
+    ready: VecDeque::new(),
+    idle: None,
+    dead: Vec::new(),
+    slice_left: TIME_SLICE,
+});
+static NEXT_ID: AtomicU64 = AtomicU64::new(IDLE_ID + 1);
+
+/// Turns the calling (boot) thread into the idle thread.
+pub fn init() {
+    SCHED.lock().current = Some(Box::new(Thread {
+        id: IDLE_ID,
+        rsp: 0,
+        _stack: None,
+    }));
+}
+
+pub fn spawn(f: impl FnOnce() + Send + 'static) {
+    let mut stack = Box::new_uninit_slice(STACK_SIZE);
+    let top = stack.as_mut_ptr() as usize + STACK_SIZE;
+    let arg = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce() + Send>));
+    let rsp = arch::init_thread_stack(top, arg as usize);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    SCHED.lock().ready.push_back(Box::new(Thread {
+        id,
+        rsp,
+        _stack: Some(stack),
+    }));
+}
+
+pub fn yield_now() {
+    reschedule(false);
+}
+
+pub fn exit() -> ! {
+    reschedule(true);
+    unreachable!("exited thread was scheduled again");
+}
+
+/// Called from the timer interrupt, after EOI.
+pub fn tick() {
+    let switch = {
+        let mut s = SCHED.lock();
+        let Some(cur) = &s.current else { return };
+        let idle = cur.id == IDLE_ID;
+        s.slice_left = s.slice_left.saturating_sub(1);
+        // Idle gives way at the first tick after work arrives.
+        idle || s.slice_left == 0
+    };
+    if switch {
+        reschedule(false);
+    }
+}
+
+/// Entry point of every new thread; `switch_context` returns into it via the arch trampoline.
+pub(crate) extern "C" fn thread_start(arg: usize) -> ! {
+    // A new thread is first entered from inside `reschedule`, where interrupts are off.
+    arch::irq_restore(true);
+    let f = unsafe { Box::from_raw(arg as *mut Box<dyn FnOnce() + Send>) };
+    f();
+    exit()
+}
+
+fn reschedule(exiting: bool) {
+    // Interrupts stay off from here until this thread is switched back in.
+    let irqs = arch::irq_save();
+    let mut s = SCHED.lock();
+    s.dead.clear();
+    s.slice_left = TIME_SLICE;
+    let next = match s.ready.pop_front() {
+        Some(t) => t,
+        None if exiting => s.idle.take().expect("idle thread missing"),
+        None => {
+            drop(s);
+            arch::irq_restore(irqs);
+            return; // nothing else to run
+        }
+    };
+    let new_rsp = next.rsp;
+    let old = s.current.replace(next).expect("scheduler not initialized");
+    // Park the old thread first, then point at its final home so the saved rsp lands there.
+    let old_rsp: *mut usize = if exiting {
+        s.dead.push(old);
+        &mut s.dead.last_mut().unwrap().rsp
+    } else if old.id == IDLE_ID {
+        &mut s.idle.insert(old).rsp
+    } else {
+        s.ready.push_back(old);
+        &mut s.ready.back_mut().unwrap().rsp
+    };
+    drop(s);
+    unsafe { arch::switch_context(old_rsp, new_rsp) };
+    arch::irq_restore(irqs);
+}
