@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["kernel", "xtask"]
+# Plain `cargo build`/`cargo test` only touch host tooling; the kernel is built by xtask for its own target.
+default-members = ["xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
