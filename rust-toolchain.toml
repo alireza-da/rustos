@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned nightly: the limine crate needs `ptr_metadata`. Bump deliberately, not by accident.
+channel = "nightly-2026-12-08"
+components = ["rust-src", "rustfmt", "clippy"]
+targets = ["x86_64-unknown-none"]
+profile = "minimal"
