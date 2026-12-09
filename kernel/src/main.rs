@@ -1,12 +1,26 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
 
-mod arch;
+extern crate alloc;
 
 use core::fmt::{self, Write};
 
 use limine::request::{BootloaderInfoRequest, BootloaderPerformanceRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
+
+// Defined before the modules so every module can use it.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        let _ = core::fmt::Write::write_fmt(&mut $crate::Serial, format_args!("{}\n", format_args!($($arg)*)));
+    }};
+}
+
+mod arch;
+mod heap;
+mod mm;
+#[cfg(debug_assertions)]
+mod selftest;
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -28,7 +42,7 @@ static BOOT_PERF: BootloaderPerformanceRequest = BootloaderPerformanceRequest::n
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 
-// shortcut: unlocked serial writer, fine while single-core with no interrupts; add a spinlock before SMP/IRQs.
+// shortcut: unlocked serial writer; lines from an interrupt handler can interleave. Add a lock before SMP.
 struct Serial;
 
 impl Write for Serial {
@@ -43,15 +57,10 @@ impl Write for Serial {
     }
 }
 
-macro_rules! println {
-    ($($arg:tt)*) => {{
-        let _ = writeln!(Serial, $($arg)*);
-    }};
-}
-
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
-    arch::init();
+    let t0 = arch::now_us();
+    arch::early_init();
     assert!(
         BASE_REVISION.is_supported(),
         "bootloader lacks Limine base revision {}",
@@ -68,10 +77,18 @@ extern "C" fn kmain() -> ! {
             p.exec_usec.saturating_sub(p.init_usec),
         );
     }
+    println!("mm: {} MiB usable", mm::usable_bytes() >> 20);
 
-    // xtask's boot test waits for this exact line.
-    println!("kernel: init done");
-    arch::halt()
+    arch::init();
+
+    #[cfg(debug_assertions)]
+    selftest::run();
+
+    // xtask's boot test waits for a line containing "kernel: init done".
+    println!("kernel: init done in {} us", arch::now_us() - t0);
+    loop {
+        arch::wait_for_interrupt();
+    }
 }
 
 #[panic_handler]
