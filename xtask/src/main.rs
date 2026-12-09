@@ -168,11 +168,20 @@ fn boot_test(iso: &Path) -> Result {
         });
         let ok = loop {
             match rx.recv_timeout(BOOT_TIMEOUT.saturating_sub(start.elapsed())) {
-                Ok(line) if line.contains(BOOT_OK) => break true,
-                // Firmware (OVMF) leaves ANSI escapes on the same line, so print from the kernel's text onward.
                 Ok(line) => {
-                    if let Some(i) = line.find("boot:").or_else(|| line.find("kernel")) {
-                        println!("  {}", line[i..].trim_end());
+                    let line = strip_ansi(&line);
+                    if !line.trim().is_empty() {
+                        println!("  {}", line.trim());
+                    }
+                    if line.contains(BOOT_OK) {
+                        break true;
+                    }
+                    if line.contains("kernel panic") {
+                        // Keep reading briefly so the panic message and frame get printed.
+                        while let Ok(rest) = rx.recv_timeout(Duration::from_millis(200)) {
+                            println!("  {}", strip_ansi(&rest).trim());
+                        }
+                        break false;
                     }
                 }
                 Err(_) => break false, // timed out, or QEMU exited (e.g. triple fault with -no-reboot)
@@ -182,11 +191,24 @@ fn boot_test(iso: &Path) -> Result {
         let _ = child.kill();
         let _ = child.wait();
         if !ok {
-            return Err(
-                format!("{fw}: kernel never printed {BOOT_OK:?} within {BOOT_TIMEOUT:?}").into(),
-            );
+            return Err(format!("{fw}: kernel did not reach {BOOT_OK:?}").into());
         }
         println!("{fw}: boot ok in {elapsed:.0?} (QEMU start to kernel init done)");
     }
     Ok(())
+}
+
+/// Drops ANSI escape sequences: OVMF clears the screen over serial.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Skip to the sequence's final letter, e.g. ESC[2J, ESC[01;01H.
+            chars.by_ref().find(|c| c.is_ascii_alphabetic());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
