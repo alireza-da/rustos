@@ -26,12 +26,14 @@ pub mod nr {
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
     pub const IOCTL: usize = 16;
+    pub const PREAD64: usize = 17;
     pub const READV: usize = 19;
     pub const WRITEV: usize = 20;
     pub const ACCESS: usize = 21;
     pub const PIPE: usize = 22;
     pub const DUP: usize = 32;
     pub const DUP2: usize = 33;
+    pub const NANOSLEEP: usize = 35;
     pub const GETPID: usize = 39;
     pub const CLONE: usize = 56;
     pub const FORK: usize = 57;
@@ -58,13 +60,17 @@ pub mod nr {
     pub const GETPGID: usize = 121;
     pub const GETSID: usize = 124;
     pub const SIGALTSTACK: usize = 131;
+    pub const STATFS: usize = 137;
+    pub const FSTATFS: usize = 138;
     pub const PRCTL: usize = 157;
     pub const ARCH_PRCTL: usize = 158;
     pub const GETTID: usize = 186;
     pub const TIME: usize = 201;
     pub const GETDENTS64: usize = 217;
     pub const SET_TID_ADDRESS: usize = 218;
+    pub const FADVISE64: usize = 221;
     pub const CLOCK_GETTIME: usize = 228;
+    pub const CLOCK_NANOSLEEP: usize = 230;
     pub const EXIT_GROUP: usize = 231;
     pub const TGKILL: usize = 234;
     pub const OPENAT: usize = 257;
@@ -76,6 +82,7 @@ pub mod nr {
     pub const PIPE2: usize = 293;
     pub const PRLIMIT64: usize = 302;
     pub const GETRANDOM: usize = 318;
+    pub const STATX: usize = 332;
     pub const RSEQ: usize = 334;
     pub const FACCESSAT2: usize = 439;
 }

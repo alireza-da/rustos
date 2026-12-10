@@ -77,20 +77,32 @@ pub fn new_address_space() -> Option<u64> {
     Some(frame)
 }
 
-pub fn map_user(
-    root: u64,
-    virt: usize,
-    phys: u64,
-    writable: bool,
-    exec: bool,
-) -> Result<(), &'static str> {
-    let mut flags = F::PRESENT | F::USER_ACCESSIBLE;
-    if writable {
+/// Leaf flags for a user page. x86 can't make a page writable or executable but
+/// unreadable, so read access is implied unless `prot` grants nothing (PROT_NONE).
+fn user_flags(prot: Prot) -> F {
+    let mut flags = F::PRESENT;
+    if prot.read || prot.write || prot.exec {
+        flags |= F::USER_ACCESSIBLE; // PROT_NONE pages stay mapped but kernel-only
+    }
+    if prot.write {
         flags |= F::WRITABLE;
     }
-    if !exec {
+    if !prot.exec {
         flags |= F::NO_EXECUTE;
     }
+    flags
+}
+
+/// User page protection, as in mmap's PROT_* bits.
+#[derive(Clone, Copy)]
+pub struct Prot {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+pub fn map_user(root: u64, virt: usize, phys: u64, prot: Prot) -> Result<(), &'static str> {
+    let flags = user_flags(prot);
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt as u64));
     let frame = PhysFrame::containing_address(PhysAddr::new(phys));
     let parents = F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE; // leaf flags decide access
@@ -99,6 +111,34 @@ pub fn map_user(
             .map_err(|_| "page mapping failed")?;
     flush.flush();
     Ok(())
+}
+
+/// Removes user page `virt` and returns its frame, which the caller frees.
+pub fn unmap_user(root: u64, virt: usize) -> Option<u64> {
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt as u64));
+    let (frame, flush) = table(root).unmap(page).ok()?;
+    flush.flush();
+    Some(frame.start_address().as_u64())
+}
+
+/// Changes the protection of mapped user page `virt`; false if it isn't mapped.
+pub fn protect_user(root: u64, virt: usize, prot: Prot) -> bool {
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt as u64));
+    match unsafe { table(root).update_flags(page, user_flags(prot)) } {
+        Ok(flush) => {
+            flush.flush();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Frame behind page `virt`, whether or not user code may access it.
+pub fn mapped_page(root: u64, virt: usize) -> Option<u64> {
+    match table(root).translate(VirtAddr::new(virt as u64)) {
+        TranslateResult::Mapped { frame, .. } => Some(frame.start_address().as_u64()),
+        _ => None,
+    }
 }
 
 /// Physical page and writability of user page `virt` (must be below `USER_END`).

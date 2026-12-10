@@ -7,13 +7,12 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::elf::{self, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
+use crate::arch::Prot;
+use crate::elf::{self, PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
 use crate::file::{Fd, OpenFile};
 use crate::fs::{self, Kind};
 use crate::sync::IrqMutex;
-use crate::syscall::errno::{
-    E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOENT, ENOEXEC, ENOMEM,
-};
+use crate::syscall::errno::{E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOEXEC, ENOMEM};
 use crate::{arch, mm, sched};
 
 pub const PAGE: usize = mm::PAGE_SIZE as usize;
@@ -23,6 +22,13 @@ const STACK_SIZE: usize = 256 * 1024;
 /// Where static-pie executables are loaded (Linux's ELF_ET_DYN_BASE).
 const PIE_BASE: usize = 0x5555_5555_4000;
 pub const MMAP_BASE: usize = 0x7000_0000_0000;
+/// Where the program interpreter (ld.so) goes: the start of the mmap area.
+const INTERP_BASE: usize = MMAP_BASE;
+pub const RW: Prot = Prot {
+    read: true,
+    write: true,
+    exec: false,
+};
 pub const MMAP_END: usize = STACK_TOP - STACK_SIZE;
 
 // Linux auxiliary vector keys (include/uapi/linux/auxvec.h).
@@ -186,8 +192,7 @@ pub fn map(
     vaddr: usize,
     len: usize,
     data: &[u8],
-    writable: bool,
-    exec: bool,
+    prot: Prot,
 ) -> Result<(), &'static str> {
     let end = vaddr
         .checked_add(len)
@@ -195,12 +200,15 @@ pub fn map(
         .ok_or("address outside user space")?;
     let mut page = vaddr & !(PAGE - 1);
     while page < end {
-        let phys = match arch::user_page(root, page) {
-            Some((phys, _)) => phys,
+        let phys = match arch::mapped_page(root, page) {
+            Some(phys) => phys,
             None => {
                 let frame = mm::alloc_frame().ok_or("out of memory")?;
                 unsafe { core::ptr::write_bytes(mm::phys_to_virt(frame) as *mut u8, 0, PAGE) };
-                arch::map_user(root, page, frame, writable, exec)?;
+                if let Err(e) = arch::map_user(root, page, frame, prot) {
+                    unsafe { mm::free_frame(frame) };
+                    return Err(e);
+                }
                 frame
             }
         };
@@ -212,6 +220,15 @@ pub fn map(
         page += PAGE;
     }
     Ok(())
+}
+
+/// Unmaps `[start, start + len)` in `root` and frees its pages; unmapped holes are fine.
+pub fn unmap(root: u64, start: usize, len: usize) {
+    for page in (start..start.saturating_add(len)).step_by(PAGE) {
+        if let Some(frame) = arch::unmap_user(root, page) {
+            unsafe { mm::free_frame(frame) };
+        }
+    }
 }
 
 /// Replaces the current process's program with the one at `path`, like execve(): ELF
@@ -261,7 +278,7 @@ fn prepare_exec(
         arch::free_address_space(sched::replace_root(img.root));
         sched::set_tls(0);
         let mut p = p.lock();
-        (p.brk_start, p.brk, p.mmap_next) = (img.brk, img.brk, MMAP_BASE);
+        (p.brk_start, p.brk, p.mmap_next) = (img.brk, img.brk, img.mmap_next);
         p.exe = fs::normalize(&cwd, &path);
         for fd in p.fds.iter_mut() {
             if fd.as_ref().is_some_and(|f| f.cloexec) {
@@ -301,16 +318,12 @@ struct Image {
     entry: usize,
     sp: usize,
     brk: usize,
+    mmap_next: usize,
 }
 
 /// Builds a new address space holding the ELF `image` and its initial stack.
 fn load(image: &[u8], path: &str, args: &[String], env: &[String]) -> Result<Image, usize> {
     let elf = elf::parse(image).map_err(|_| ENOEXEC)?;
-    if elf.phdrs.iter().any(|p| p.kind == PT_INTERP) {
-        // shortcut: no dynamic loader yet; Linux would run the PT_INTERP program.
-        println!("exec: {path}: dynamically linked programs are not supported yet");
-        return Err(ENOENT);
-    }
     let root = arch::new_address_space().ok_or(ENOMEM)?;
     let img = build(&elf, image, root, path, args, env);
     if img.is_err() {
@@ -328,34 +341,40 @@ fn build(
     env: &[String],
 ) -> Result<Image, usize> {
     let base = if elf.pie { PIE_BASE } else { 0 };
+    let end = load_segments(elf, image, root, base, MMAP_BASE)?;
+    // Program headers: PT_PHDR, else wherever the segment holding them was loaded.
+    let phdr_addr = elf
+        .phdrs
+        .iter()
+        .find(|p| p.kind == PT_PHDR)
+        .map(|p| base + p.vaddr);
+    let phdr_addr = phdr_addr.or_else(|| {
+        let p = elf.phdrs.iter().find(|p| {
+            p.kind == PT_LOAD && p.offset <= elf.phoff && elf.phoff < p.offset + p.filesz
+        })?;
+        Some(base + p.vaddr + (elf.phoff - p.offset))
+    });
 
-    let mut end = 0;
-    let mut phdr_addr = None;
-    for p in &elf.phdrs {
-        let start = base.checked_add(p.vaddr).ok_or(ENOEXEC)?;
-        match p.kind {
-            PT_PHDR => phdr_addr = Some(start),
-            PT_LOAD => {
-                let seg_end = start.checked_add(p.memsz).filter(|&e| e <= MMAP_BASE);
-                let seg_end = seg_end.ok_or(ENOEXEC)?;
-                let data = &image[p.offset..p.offset + p.filesz];
-                map(
-                    root,
-                    start,
-                    p.memsz,
-                    data,
-                    p.flags & PF_W != 0,
-                    p.flags & PF_X != 0,
-                )
-                .map_err(|_| ENOMEM)?;
-                if p.offset == 0 && phdr_addr.is_none() {
-                    phdr_addr = Some(start + elf.phoff); // headers are mapped with the first segment
-                }
-                end = end.max(seg_end);
+    // Dynamically linked: load the interpreter (ld.so) too and start there; it loads the
+    // libraries and then jumps to the program's entry (AT_ENTRY).
+    let (entry, interp_base, mmap_next) = match elf.phdrs.iter().find(|p| p.kind == PT_INTERP) {
+        Some(p) => {
+            let name = image.get(p.offset..p.offset + p.filesz).ok_or(ENOEXEC)?;
+            let name = name.strip_suffix(&[0]).unwrap_or(name);
+            let name = core::str::from_utf8(name).map_err(|_| ENOEXEC)?;
+            let node = fs::resolve("/", name, true)?;
+            let &Kind::File(ld_image) = &node.kind else {
+                return Err(EACCES);
+            };
+            let ld = elf::parse(ld_image).map_err(|_| ENOEXEC)?;
+            if !ld.pie || ld.phdrs.iter().any(|p| p.kind == PT_INTERP) {
+                return Err(ENOEXEC);
             }
-            _ => {}
+            let ld_end = load_segments(&ld, ld_image, root, INTERP_BASE, MMAP_END)?;
+            (INTERP_BASE + ld.entry, INTERP_BASE, page_up(ld_end))
         }
-    }
+        None => (base + elf.entry, 0, MMAP_BASE),
+    };
 
     // Initial stack, top down: strings and random bytes, then (16-byte aligned)
     // argc, argv[], NULL, envp[], NULL, auxv pairs, AT_NULL.
@@ -380,7 +399,7 @@ fn build(
         (AT_PHENT, elf::PHDR_SIZE),
         (AT_PHNUM, elf.phdrs.len()),
         (AT_PAGESZ, PAGE),
-        (AT_BASE, 0),
+        (AT_BASE, interp_base),
         (AT_ENTRY, base + elf.entry),
         (AT_UID, 0),
         (AT_EUID, 0),
@@ -408,13 +427,38 @@ fn build(
     stack.extend(words.iter().flat_map(|w| w.to_le_bytes()));
     stack.resize(strings_base - sp, 0);
     stack.extend_from_slice(&strings);
-    map(root, STACK_TOP - STACK_SIZE, STACK_SIZE, &[], true, false).map_err(|_| ENOMEM)?;
-    map(root, sp, stack.len(), &stack, true, false).map_err(|_| ENOMEM)?;
+    map(root, STACK_TOP - STACK_SIZE, STACK_SIZE, &[], RW).map_err(|_| ENOMEM)?;
+    map(root, sp, stack.len(), &stack, RW).map_err(|_| ENOMEM)?;
 
     Ok(Image {
         root,
-        entry: base + elf.entry,
+        entry,
         sp,
         brk: page_up(end),
+        mmap_next,
     })
+}
+
+/// Maps the PT_LOAD segments of `elf` at `base`, all below `limit`; returns their end.
+fn load_segments(
+    elf: &elf::Elf,
+    image: &[u8],
+    root: u64,
+    base: usize,
+    limit: usize,
+) -> Result<usize, usize> {
+    let mut end = 0;
+    for p in elf.phdrs.iter().filter(|p| p.kind == PT_LOAD) {
+        let start = base.checked_add(p.vaddr).ok_or(ENOEXEC)?;
+        let seg_end = start.checked_add(p.memsz).filter(|&e| e <= limit);
+        end = end.max(seg_end.ok_or(ENOEXEC)?);
+        let prot = Prot {
+            read: p.flags & PF_R != 0,
+            write: p.flags & PF_W != 0,
+            exec: p.flags & PF_X != 0,
+        };
+        let data = &image[p.offset..p.offset + p.filesz];
+        map(root, start, p.memsz, data, prot).map_err(|_| ENOMEM)?;
+    }
+    Ok(end)
 }

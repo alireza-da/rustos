@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync::IrqMutex as Mutex;
 
-use crate::fs::{Device, Inode, Kind, S_IFCHR, S_IFMT};
+use crate::fs::{Device, Inode, Kind};
 use crate::sched;
 use crate::syscall::errno::{EAGAIN, EBADF, EINVAL, EISDIR, EPIPE, ESPIPE};
 
@@ -144,6 +144,23 @@ impl OpenFile {
         }
     }
 
+    /// Reads at `offset` without moving the file offset (pread).
+    pub fn pread(&self, buf: &mut [u8], offset: usize) -> Result<usize, usize> {
+        match &self.target {
+            Target::Inode(node) => match &node.kind {
+                Kind::File(data) => {
+                    let data = data.get(offset..).unwrap_or(&[]);
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n)
+                }
+                Kind::Dir(_) => Err(EISDIR),
+                _ => Err(ESPIPE),
+            },
+            _ => Err(ESPIPE),
+        }
+    }
+
     pub fn seek(&self, offset: i64, whence: usize) -> Result<usize, usize> {
         let Target::Inode(node) = &self.target else {
             return Err(ESPIPE);
@@ -182,32 +199,56 @@ impl Drop for OpenFile {
     }
 }
 
-/// Linux `struct stat` for x86_64 (144 bytes).
-pub fn stat_bytes(node: Option<&Inode>) -> [u8; 144] {
+/// inode number, mode, size and device number (major, minor) for the stat calls;
+/// `None` is a pipe.
+fn stat_fields(node: Option<&Inode>) -> (u64, u32, u64, (u32, u32)) {
     const FIFO: u32 = 0o010000 | 0o600;
-    let (ino, mode, size) = match node {
-        Some(n) => {
-            let size = match &n.kind {
-                Kind::File(d) => d.len(),
-                Kind::Symlink(t) => t.len(),
-                _ => 0,
-            };
-            (n.ino, n.mode, size)
-        }
-        None => (0, FIFO, 0), // pipes
+    let Some(n) = node else {
+        return (0, FIFO, 0, (0, 0));
     };
-    let rdev: u64 = match mode & S_IFMT {
-        S_IFCHR => 5 << 8 | 1,
+    let size = match &n.kind {
+        Kind::File(d) => d.len(),
+        Kind::Symlink(t) => t.len(),
         _ => 0,
     };
+    let rdev = match n.kind {
+        Kind::Device(Device::Null) => (1, 3),
+        Kind::Device(Device::Console) => (5, 1),
+        _ => (0, 0),
+    };
+    (n.ino, n.mode, size as u64, rdev)
+}
+
+/// Linux `struct stat` for x86_64 (144 bytes).
+pub fn stat_bytes(node: Option<&Inode>) -> [u8; 144] {
+    let (ino, mode, size, (major, minor)) = stat_fields(node);
+    let rdev = (major as u64) << 8 | minor as u64; // old encoding, exact for small numbers
     let mut s = [0u8; 144];
     s[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
     s[8..16].copy_from_slice(&ino.to_le_bytes());
     s[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
     s[24..28].copy_from_slice(&mode.to_le_bytes());
     s[40..48].copy_from_slice(&rdev.to_le_bytes());
-    s[48..56].copy_from_slice(&(size as u64).to_le_bytes());
+    s[48..56].copy_from_slice(&size.to_le_bytes());
     s[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
-    s[64..72].copy_from_slice(&(size as u64).div_ceil(512).to_le_bytes()); // st_blocks
+    s[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes()); // st_blocks
+    s
+}
+
+/// Linux `struct statx` (256 bytes) with the basic fields.
+pub fn statx_bytes(node: Option<&Inode>) -> [u8; 256] {
+    const STATX_BASIC_STATS: u32 = 0x7ff;
+    let (ino, mode, size, (major, minor)) = stat_fields(node);
+    let mut s = [0u8; 256];
+    s[0..4].copy_from_slice(&STATX_BASIC_STATS.to_le_bytes());
+    s[4..8].copy_from_slice(&4096u32.to_le_bytes()); // stx_blksize
+    s[16..20].copy_from_slice(&1u32.to_le_bytes()); // stx_nlink
+    s[28..30].copy_from_slice(&(mode as u16).to_le_bytes());
+    s[32..40].copy_from_slice(&ino.to_le_bytes());
+    s[40..48].copy_from_slice(&size.to_le_bytes());
+    s[48..56].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    s[128..132].copy_from_slice(&major.to_le_bytes());
+    s[132..136].copy_from_slice(&minor.to_le_bytes());
+    s[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor, matching st_dev
     s
 }

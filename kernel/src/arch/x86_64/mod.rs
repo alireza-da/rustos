@@ -5,7 +5,8 @@ mod paging;
 mod syscall;
 
 pub use paging::{
-    current_root, fork_address_space, free_address_space, map_user, new_address_space, user_page,
+    Prot, current_root, fork_address_space, free_address_space, map_user, mapped_page,
+    new_address_space, protect_user, unmap_user, user_page,
 };
 pub use syscall::{UserRegs, enter_user, nr};
 

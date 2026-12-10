@@ -15,6 +15,9 @@ const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 const OVMF: &str = "/usr/share/ovmf/OVMF.fd";
 /// Static busybox from the host (Debian/Ubuntu package busybox-static), unmodified.
 const BUSYBOX: &str = "/usr/bin/busybox";
+/// Dynamically linked host programs (GNU coreutils), copied with their shared libraries and
+/// ld.so to test dynamic linking.
+const DYNAMIC: &[&str] = &["/usr/bin/cat", "/usr/bin/ls"];
 /// Printed by the kernel when /init (rootfs/init, run by busybox sh) exits cleanly.
 const BOOT_OK: &str = "user: pid 1 exited with status 0";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -149,7 +152,8 @@ fn build(release: bool) -> Result<PathBuf> {
 }
 
 /// Root filesystem as a cpio "newc" archive, the format Linux initramfs uses:
-/// /init, busybox with a symlink per applet in /bin, and the hello test program.
+/// /init, busybox with a symlink per applet in /bin, the hello test program, and the
+/// DYNAMIC programs with the libraries `ldd` lists for them, at the same paths.
 fn initramfs(root: &Path, hello: Vec<u8>) -> Result<Vec<u8>> {
     let busybox = fs::read(BUSYBOX)
         .map_err(|e| format!("{BUSYBOX}: {e} (install the busybox-static package)"))?;
@@ -164,6 +168,35 @@ fn initramfs(root: &Path, hello: Vec<u8>) -> Result<Vec<u8>> {
         if applet != "busybox" {
             cpio.add(&format!("bin/{applet}"), 0o120777, b"busybox");
         }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    for program in DYNAMIC {
+        files.insert(program.to_string());
+        let ldd = Command::new("ldd").arg(program).output()?;
+        // Lines are "name => /path (addr)" or "/path (addr)"; vdso has no path.
+        for line in String::from_utf8(ldd.stdout)?.lines() {
+            let path = line.split("=>").last().unwrap().split_whitespace().next();
+            files.extend(path.filter(|p| p.starts_with('/')).map(String::from));
+        }
+    }
+    for path in files {
+        let mut dir = String::new();
+        for part in path[1..]
+            .split('/')
+            .rev()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            dir = if dir.is_empty() {
+                part.into()
+            } else {
+                format!("{dir}/{part}")
+            };
+            cpio.add(&dir, 0o040755, b"");
+        }
+        cpio.add(&path[1..], 0o100755, &fs::read(&path)?); // fs::read follows symlinks
     }
     Ok(cpio.finish())
 }

@@ -8,6 +8,7 @@ pub const PT_LOAD: u32 = 1;
 pub const PT_INTERP: u32 = 3;
 pub const PT_PHDR: u32 = 6;
 pub const PF_X: u32 = 1;
+pub const PF_R: u32 = 4;
 pub const PF_W: u32 = 2;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
