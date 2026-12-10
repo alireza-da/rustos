@@ -7,7 +7,7 @@ mod syscall;
 
 pub use paging::{
     Prot, current_root, fork_address_space, free_address_space, map_user, mapped_page,
-    new_address_space, protect_user, unmap_user, user_page,
+    new_address_space, protect_user, unmap_user, user_page, user_regions,
 };
 pub use signal::{enter_signal_handler, return_from_signal_handler};
 pub use syscall::{UserRegs, enter_user, nr};
@@ -200,6 +200,77 @@ pub fn putc(byte: u8) {
         while inb(COM1 + 5) & 0x20 == 0 {}
         outb(COM1, byte);
     }
+}
+
+/// /proc/cpuinfo for the (single) CPU, in Linux's x86 format.
+pub fn cpuinfo() -> alloc::string::String {
+    use core::arch::x86_64::__cpuid;
+    let regs = |leaf| __cpuid(leaf);
+    let word = |r: u32| r.to_le_bytes();
+    let v = regs(0);
+    let vendor: alloc::vec::Vec<u8> = [v.ebx, v.edx, v.ecx].into_iter().flat_map(word).collect();
+    let mut brand = alloc::vec::Vec::new();
+    if regs(0x8000_0000).eax >= 0x8000_0004 {
+        for leaf in 0x8000_0002..=0x8000_0004 {
+            let r = regs(leaf);
+            brand.extend([r.eax, r.ebx, r.ecx, r.edx].into_iter().flat_map(word));
+        }
+    }
+    let brand = alloc::string::String::from_utf8_lossy(&brand);
+    let f = regs(1);
+    let family = (f.eax >> 8 & 0xf)
+        + if f.eax >> 8 & 0xf == 0xf {
+            f.eax >> 20 & 0xff
+        } else {
+            0
+        };
+    let model = (f.eax >> 4 & 0xf) | (f.eax >> 12 & 0xf0);
+    let ext = regs(0x8000_0001);
+    let bits = [
+        (f.edx, 0, "fpu"),
+        (f.edx, 4, "tsc"),
+        (f.edx, 5, "msr"),
+        (f.edx, 6, "pae"),
+        (f.edx, 8, "cx8"),
+        (f.edx, 9, "apic"),
+        (f.edx, 15, "cmov"),
+        (f.edx, 19, "clflush"),
+        (f.edx, 23, "mmx"),
+        (f.edx, 24, "fxsr"),
+        (f.edx, 25, "sse"),
+        (f.edx, 26, "sse2"),
+        (ext.edx, 11, "syscall"),
+        (ext.edx, 20, "nx"),
+        (ext.edx, 29, "lm"),
+        (f.ecx, 0, "pni"),
+        (f.ecx, 9, "ssse3"),
+        (f.ecx, 13, "cx16"),
+        (f.ecx, 19, "sse4_1"),
+        (f.ecx, 20, "sse4_2"),
+        (f.ecx, 21, "x2apic"),
+        (f.ecx, 23, "popcnt"),
+        (f.ecx, 26, "xsave"),
+        (f.ecx, 28, "avx"),
+        (f.ecx, 30, "rdrand"),
+        (f.ecx, 31, "hypervisor"),
+    ];
+    let flags: alloc::vec::Vec<&str> = bits
+        .iter()
+        .filter(|(r, b, _)| r >> b & 1 != 0)
+        .map(|&(_, _, n)| n)
+        .collect();
+    let mhz = tsc_hz() as f64 / 1e6;
+    alloc::format!(
+        "processor\t: 0\nvendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model}\n\
+         model name\t: {}\nstepping\t: {}\ncpu MHz\t\t: {mhz:.3}\nphysical id\t: 0\n\
+         siblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nfpu\t\t: yes\nflags\t\t: {}\n\
+         bogomips\t: {:.2}\naddress sizes\t: 48 bits virtual\n\n",
+        alloc::string::String::from_utf8_lossy(&vendor),
+        brand.trim_matches(['\0', ' ']),
+        f.eax & 0xf,
+        flags.join(" "),
+        mhz * 2.0,
+    )
 }
 
 /// A byte typed on the serial console, if any.

@@ -185,6 +185,9 @@ fn initramfs(root: &Path, hello: Vec<u8>) -> Result<Vec<u8>> {
     let mut cpio = Cpio::default();
     cpio.add("bin", 0o040755, b"");
     cpio.add("dev", 0o040755, b"");
+    cpio.add("proc", 0o040555, b"");
+    cpio.add("sys", 0o040555, b"");
+    cpio.add("tmp", 0o041777, b"");
     cpio.add("init", 0o100755, &fs::read(root.join("rootfs/init"))?);
     cpio.add("bin/busybox", 0o100755, &busybox);
     cpio.add("bin/hello", 0o100755, &hello);

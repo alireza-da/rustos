@@ -3,6 +3,7 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use limine::request::DateAtBootRequest;
@@ -11,7 +12,9 @@ use crate::arch::{self, Prot, UserRegs, nr};
 use crate::file::{Fd, O_NONBLOCK, OpenFile, Target};
 use crate::fs::{self, Kind, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::process::{self, MAX_FDS, MMAP_BASE, MMAP_END, PAGE, Process, page_up};
-use crate::{sched, signal};
+use crate::{mm, sched, signal};
+
+mod vfs;
 
 /// errno values (include/uapi/asm-generic/errno-base.h and errno.h).
 pub mod errno {
@@ -27,19 +30,22 @@ pub mod errno {
     pub const ENOMEM: usize = 12;
     pub const EACCES: usize = 13;
     pub const EFAULT: usize = 14;
+    pub const EBUSY: usize = 16;
     pub const EEXIST: usize = 17;
+    pub const EXDEV: usize = 18;
     pub const ENODEV: usize = 19;
     pub const ENOTDIR: usize = 20;
     pub const EISDIR: usize = 21;
     pub const EINVAL: usize = 22;
     pub const EMFILE: usize = 24;
     pub const ENOTTY: usize = 25;
+    pub const ENOSPC: usize = 28;
     pub const ESPIPE: usize = 29;
-    pub const EROFS: usize = 30;
     pub const EPIPE: usize = 32;
     pub const ERANGE: usize = 34;
     pub const ENAMETOOLONG: usize = 36;
     pub const ENOSYS: usize = 38;
+    pub const ENOTEMPTY: usize = 39;
     pub const ELOOP: usize = 40;
     /// Kernel-internal (never seen by programs): restart the call after a signal unless its
     /// handler lacks SA_RESTART, in which case the call fails with EINTR.
@@ -49,12 +55,15 @@ pub mod errno {
 }
 use errno::*;
 
-type Result = core::result::Result<usize, usize>;
+type Res<T> = core::result::Result<T, usize>;
+type Result = Res<usize>;
 
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+const NOFOLLOW: usize = AT_SYMLINK_NOFOLLOW;
 const AT_EMPTY_PATH: usize = 0x1000;
 const O_ACCMODE: usize = 3;
+const O_WRONLY: usize = 1;
 const O_CREAT: usize = 0o100;
 const O_EXCL: usize = 0o200;
 const O_TRUNC: usize = 0o1000;
@@ -77,18 +86,49 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::WRITE => write(a[0], a[1], a[2]),
         nr::READV => vector(a[0], a[1], a[2], read),
         nr::WRITEV => vector(a[0], a[1], a[2], write),
-        nr::OPEN => openat(cwd, a[0], a[1]),
-        nr::OPENAT => openat(a[0], a[1], a[2]),
+        nr::OPEN => vfs::openat(cwd, a[0], a[1], a[2]),
+        nr::OPENAT => vfs::openat(a[0], a[1], a[2], a[3]),
+        nr::CREAT => vfs::openat(cwd, a[0], O_CREAT | O_WRONLY | O_TRUNC, a[1]),
         nr::CLOSE => close(a[0]),
         nr::LSEEK => with_file(a[0], |f| f.seek(a[1] as i64, a[2])),
-        nr::STAT => stat(cwd, a[0], 0, None, a[1], false),
-        nr::LSTAT => stat(cwd, a[0], AT_SYMLINK_NOFOLLOW, None, a[1], false),
-        nr::FSTAT => stat(AT_FDCWD as usize, 0, AT_EMPTY_PATH, Some(a[0]), a[1], false),
-        nr::NEWFSTATAT => stat(a[0], a[1], a[3], None, a[2], false),
-        nr::STATX => stat(a[0], a[1], a[2], None, a[4], true),
+        nr::STAT => user_path(a[0]).and_then(|p| stat(cwd, &p, 0, a[1], false)),
+        nr::LSTAT => user_path(a[0]).and_then(|p| stat(cwd, &p, NOFOLLOW, a[1], false)),
+        nr::FSTAT => stat(a[0], "", AT_EMPTY_PATH, a[1], false),
+        nr::NEWFSTATAT => user_path(a[1]).and_then(|p| stat(a[0], &p, a[3], a[2], false)),
+        nr::STATX => user_path(a[1]).and_then(|p| stat(a[0], &p, a[2], a[4], true)),
         nr::PREAD64 => pread(a[0], a[1], a[2], a[3]),
-        nr::STATFS => statfs(Some(a[0]), None, a[1]),
-        nr::FSTATFS => statfs(None, Some(a[0]), a[1]),
+        nr::PWRITE64 => pwrite(a[0], a[1], a[2], a[3]),
+        nr::SENDFILE => vfs::sendfile(a[0], a[1], a[2], a[3]),
+        nr::STATFS => vfs::statfs(Some(a[0]), None, a[1]),
+        nr::FSTATFS => vfs::statfs(None, Some(a[0]), a[1]),
+        nr::MKDIR => vfs::mkdirat(cwd, a[0], a[1]),
+        nr::MKDIRAT => vfs::mkdirat(a[0], a[1], a[2]),
+        nr::RMDIR => vfs::unlinkat(cwd, a[0], 0x200),
+        nr::UNLINK => vfs::unlinkat(cwd, a[0], 0),
+        nr::UNLINKAT => vfs::unlinkat(a[0], a[1], a[2]),
+        nr::RENAME => vfs::renameat2(cwd, a[0], cwd, a[1], 0),
+        nr::RENAMEAT => vfs::renameat2(a[0], a[1], a[2], a[3], 0),
+        nr::RENAMEAT2 => vfs::renameat2(a[0], a[1], a[2], a[3], a[4]),
+        nr::LINK => vfs::linkat(cwd, a[0], cwd, a[1], 0),
+        nr::LINKAT => vfs::linkat(a[0], a[1], a[2], a[3], a[4]),
+        nr::SYMLINK => vfs::symlinkat(a[0], cwd, a[1]),
+        nr::SYMLINKAT => vfs::symlinkat(a[0], a[1], a[2]),
+        nr::TRUNCATE => vfs::truncate(a[0], a[1]),
+        nr::FTRUNCATE => vfs::ftruncate(a[0], a[1]),
+        nr::CHMOD => vfs::chmod(cwd, a[0], a[1], 0),
+        nr::FCHMOD => vfs::chmod(a[0], 0, a[1], 0),
+        nr::FCHMODAT => vfs::chmod(a[0], a[1], a[2], 0), // the syscall has no flags argument
+        nr::CHOWN => vfs::chown(cwd, a[0], a[1], a[2], 0),
+        nr::LCHOWN => vfs::chown(cwd, a[0], a[1], a[2], NOFOLLOW),
+        nr::FCHOWN => vfs::chown(a[0], 0, a[1], a[2], 0),
+        nr::FCHOWNAT => vfs::chown(a[0], a[1], a[2], a[3], a[4]),
+        nr::UTIMENSAT => vfs::utimensat(a[0], a[1], a[2], a[3]),
+        // shortcut: everything is in memory, so there is nothing to flush.
+        nr::FSYNC | nr::FDATASYNC | nr::SYNCFS => with_file(a[0], |_| Ok(0)),
+        nr::SYNC => Ok(0),
+        nr::MOUNT => vfs::mount(a[0], a[1], a[2], a[3]),
+        nr::UMOUNT2 => vfs::umount2(a[0]),
+        nr::FCHDIR => vfs::fchdir(a[0]),
         nr::FADVISE64 => with_file(a[0], |_| Ok(0)), // advice only
         nr::NANOSLEEP => nanosleep(0, 0, a[0], a[1]),
         nr::CLOCK_NANOSLEEP => nanosleep(a[0], a[1], a[2], a[3]),
@@ -136,8 +176,9 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::SETSID => process::setsid(caller()).map(|s| s as usize),
         nr::GETPPID => Ok(process::ppid(sched::current_id()) as usize),
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(0), // shortcut: everyone is root
-        nr::UMASK => Ok(0o022), // shortcut: fixed umask until files can be created
+        nr::UMASK => vfs::set_umask(a[0]),
         nr::UNAME => uname(a[0]),
+        nr::SYSINFO => sysinfo(a[0]),
         nr::GETRLIMIT => rlimit(a[0], a[1]),
         nr::PRLIMIT64 => rlimit(a[1], a[3]),
         nr::CLOCK_GETTIME => clock_gettime(a[0], a[1]),
@@ -373,48 +414,18 @@ fn vector(fd: usize, iov: usize, count: usize, op: fn(usize, usize, usize) -> Re
 }
 
 /// Directory that relative `path` is looked up from: the cwd, or open directory `dirfd`.
-fn base_dir(p: &Process, dirfd: usize, path: &str) -> core::result::Result<String, usize> {
+/// Path lookups run after the process lock is released: procfs lookups take it.
+fn base_dir(dirfd: usize, path: &str) -> Res<String> {
+    let p = current()?;
+    let p = p.lock();
     if path.starts_with('/') || dirfd as i32 == AT_FDCWD {
         return Ok(p.cwd.clone());
     }
     let file = p.file(dirfd)?;
     match file.inode() {
-        Some(node) if node.mode & S_IFMT == S_IFDIR => Ok(file.path.clone()),
+        Some(node) if node.is_dir() => Ok(file.path.clone()),
         _ => Err(ENOTDIR),
     }
-}
-
-fn openat(dirfd: usize, path: usize, flags: usize) -> Result {
-    let path = user_path(path)?;
-    let p = current()?;
-    let mut p = p.lock();
-    let base = base_dir(&p, dirfd, &path)?;
-    let node = match fs::resolve(&base, &path, flags & O_NOFOLLOW == 0) {
-        Err(ENOENT) if flags & O_CREAT != 0 => return Err(EROFS),
-        r => r?,
-    };
-    if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
-        return Err(EEXIST);
-    }
-    let writing = flags & O_ACCMODE != 0 || flags & O_TRUNC != 0;
-    match node.kind {
-        Kind::Dir(_) if writing => return Err(EISDIR),
-        Kind::Dir(_) => {}
-        _ if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
-        // shortcut: the initramfs is read-only until there is a writable tmpfs.
-        Kind::File(_) | Kind::Symlink(_) if writing => return Err(EROFS),
-        _ => {}
-    }
-    let keep = O_ACCMODE | O_APPEND | O_NONBLOCK as usize;
-    let path = fs::normalize(&base, &path);
-    let file = OpenFile::new(Target::Inode(node), path, (flags & keep) as u32);
-    p.add_fd(
-        Fd {
-            file,
-            cloexec: flags & O_CLOEXEC != 0,
-        },
-        0,
-    )
 }
 
 fn ioctl(fd: usize, cmd: usize, arg: usize) -> Result {
@@ -438,34 +449,10 @@ fn close(fd: usize) -> Result {
     Ok(0)
 }
 
-/// All the stat calls: `fd` (fstat), or `path` relative to `dirfd` (an empty path with
-/// AT_EMPTY_PATH means `dirfd` itself). Writes `struct statx` if `statx`, else `struct stat`.
-fn stat(
-    dirfd: usize,
-    path: usize,
-    flags: usize,
-    fd: Option<usize>,
-    buf: usize,
-    statx: bool,
-) -> Result {
-    let path = match fd {
-        Some(_) => String::new(),
-        None => user_path(path)?,
-    };
-    let empty = path.is_empty() && flags & AT_EMPTY_PATH != 0;
-    let fd = fd.or((empty && dirfd as i32 != AT_FDCWD).then_some(dirfd));
-    let node = {
-        let p = current()?;
-        let p = p.lock();
-        match fd {
-            Some(fd) => p.file(fd)?.inode().cloned(), // None: a pipe
-            None => {
-                let base = base_dir(&p, dirfd, &path)?;
-                let path = if empty { "." } else { &path };
-                Some(fs::resolve(&base, path, flags & AT_SYMLINK_NOFOLLOW == 0)?)
-            }
-        }
-    };
+/// All the stat calls: `path` relative to `dirfd` (an empty path with AT_EMPTY_PATH means
+/// `dirfd` itself). Writes `struct statx` if `statx`, else `struct stat`.
+fn stat(dirfd: usize, path: &str, flags: usize, buf: usize, statx: bool) -> Result {
+    let node = vfs::node_at(dirfd, path, flags)?;
     if statx {
         copy_out(buf, &crate::file::statx_bytes(node.as_deref()))
     } else {
@@ -473,36 +460,20 @@ fn stat(
     }
 }
 
-/// Every path is in the one read-only in-memory filesystem; reports it like Linux's ramfs.
-fn statfs(path: Option<usize>, fd: Option<usize>, buf: usize) -> Result {
-    const RAMFS_MAGIC: u64 = 0x8584_58f6;
-    const ST_RDONLY: u64 = 1;
-    if let Some(path) = path {
-        let path = user_path(path)?;
-        let cwd = current()?.lock().cwd.clone();
-        fs::resolve(&cwd, &path, true)?;
-    }
-    if let Some(fd) = fd {
-        current()?.lock().file(fd)?;
-    }
-    // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen,
-    // frsize, flags, spare[4].
-    let mut s = [0u8; 120];
-    for (i, v) in [
-        (0, RAMFS_MAGIC),
-        (8, 4096),
-        (64, 255),
-        (72, 4096),
-        (80, ST_RDONLY),
-    ] {
-        s[i..i + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    copy_out(buf, &s)
-}
-
 fn pread(fd: usize, buf: usize, len: usize, offset: usize) -> Result {
+    if (offset as i64) < 0 {
+        return Err(EINVAL);
+    }
     let buf = user_bytes_mut(buf, len)?;
     with_file(fd, |f| f.pread(buf, offset))
+}
+
+fn pwrite(fd: usize, buf: usize, len: usize, offset: usize) -> Result {
+    if (offset as i64) < 0 {
+        return Err(EINVAL);
+    }
+    let buf = user_bytes(buf, len)?;
+    with_file(fd, |f| f.pwrite(buf, offset))
 }
 
 /// nanosleep and clock_nanosleep (TIMER_ABSTIME: `req` is a deadline on `clock`).
@@ -558,19 +529,12 @@ fn getdents64(fd: usize, buf: usize, len: usize) -> Result {
     let Some(node) = file.inode() else {
         return Err(ENOTDIR);
     };
-    let Kind::Dir(entries) = &node.kind else {
-        return Err(ENOTDIR);
-    };
-    let mut list: Vec<(String, u64, u32)> = alloc::vec![
+    let mut list: Vec<(String, u64, u32)> = vec![
         (".".into(), node.ino, S_IFDIR),
         ("..".into(), node.ino, S_IFDIR), // shortcut: ".." reports the directory's own inode
     ];
-    list.extend(
-        entries
-            .lock()
-            .iter()
-            .map(|(name, n)| (name.clone(), n.ino, n.mode)),
-    );
+    // shortcut: offsets index a fresh listing, so changes between calls can skip entries.
+    list.extend(node.list()?);
     let out = user_bytes_mut(buf, len)?;
     let mut off = file.offset.lock();
     let mut pos = 0;
@@ -690,42 +654,29 @@ fn getcwd(buf: usize, size: usize) -> Result {
 
 fn chdir(path: usize) -> Result {
     let path = user_path(path)?;
-    let p = current()?;
-    let mut p = p.lock();
-    let node = fs::resolve(&p.cwd, &path, true)?;
-    if node.mode & S_IFMT != S_IFDIR {
+    let cwd = base_dir(AT_FDCWD as usize, &path)?;
+    if !fs::resolve(&cwd, &path, true)?.is_dir() {
         return Err(ENOTDIR);
     }
-    p.cwd = fs::normalize(&p.cwd, &path);
+    current()?.lock().cwd = fs::normalize(&cwd, &path);
     Ok(0)
 }
 
 fn access(dirfd: usize, path: usize, mode: usize) -> Result {
     const X_OK: usize = 1;
-    const W_OK: usize = 2;
     let path = user_path(path)?;
-    let node = {
-        let p = current()?;
-        let p = p.lock();
-        fs::resolve(&base_dir(&p, dirfd, &path)?, &path, true)?
-    };
-    match node.kind {
-        Kind::File(_) | Kind::Dir(_) if mode & W_OK != 0 => Err(EROFS),
-        _ if mode & X_OK != 0 && node.mode & 0o111 == 0 => Err(EACCES),
-        _ => Ok(0),
+    let node = fs::resolve(&base_dir(dirfd, &path)?, &path, true)?;
+    // shortcut: everyone is root, so only execute permission can be missing.
+    match mode & X_OK != 0 && node.mode() & 0o111 == 0 {
+        true => Err(EACCES),
+        false => Ok(0),
     }
 }
 
 fn readlinkat(dirfd: usize, path: usize, buf: usize, size: usize) -> Result {
     let path = user_path(path)?;
-    let node = {
-        let p = current()?;
-        let p = p.lock();
-        fs::resolve(&base_dir(&p, dirfd, &path)?, &path, false)?
-    };
-    let Kind::Symlink(target) = &node.kind else {
-        return Err(EINVAL);
-    };
+    let node = fs::resolve(&base_dir(dirfd, &path)?, &path, false)?;
+    let target = node.link_target().ok_or(EINVAL)?;
     let n = target.len().min(size);
     copy_out(buf, &target.as_bytes()[..n])?;
     Ok(n)
@@ -787,7 +738,7 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
     let parent = current()?;
     let root = arch::fork_address_space(arch::current_root()).ok_or(ENOMEM)?;
     let id = sched::alloc_id();
-    let child = parent.lock().fork();
+    let child = Arc::new(spin::Mutex::new(parent.lock().fork(root)));
     let mut regs = regs.clone();
     regs.set_return(0);
     if sp != 0 {
@@ -804,7 +755,7 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
     } else {
         sched::tls()
     };
-    process::register(id, sched::current_id(), child.signals.clone());
+    process::register(id, sched::current_id(), &child);
     sched::spawn_user(id, &regs, root, tls, child);
     Ok(id as usize)
 }
@@ -845,6 +796,23 @@ fn uname(buf: usize) -> Result {
     copy_out(buf, &u)
 }
 
+fn sysinfo(buf: usize) -> Result {
+    // struct sysinfo: uptime, loads[3], totalram, freeram, sharedram, bufferram, totalswap,
+    // freeswap, procs (u16), totalhigh, freehigh, mem_unit (u32).
+    let total = mm::usable_bytes();
+    let mut s = [0u8; 112];
+    for (at, v) in [
+        (0, arch::now_us() / 1_000_000),
+        (32, total),
+        (40, total.saturating_sub(mm::used_bytes())),
+    ] {
+        s[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    s[80..82].copy_from_slice(&(process::pids().len() as u16).to_le_bytes());
+    s[104..108].copy_from_slice(&1u32.to_le_bytes());
+    copy_out(buf, &s)
+}
+
 fn rlimit(resource: usize, old: usize) -> Result {
     const RLIMIT_STACK: usize = 3;
     const RLIMIT_NOFILE: usize = 7;
@@ -865,7 +833,7 @@ fn rlimit(resource: usize, old: usize) -> Result {
 
 /// Microseconds since the Unix epoch.
 // shortcut: the TSC counts from reset, so this runs ahead by the firmware's boot time.
-fn realtime_us() -> u64 {
+pub(crate) fn realtime_us() -> u64 {
     let boot = BOOT_DATE
         .response()
         .map_or(0, |d| d.timestamp.max(0) as u64);
@@ -967,16 +935,20 @@ fn mmap(addr: usize, len: usize, prot_bits: usize, flags: usize, fd: usize, off:
         return Err(EINVAL);
     }
     let p = current()?;
-    let data: &'static [u8] = if flags & MAP_ANONYMOUS != 0 {
-        &[]
+    let contents = if flags & MAP_ANONYMOUS != 0 {
+        None
     } else {
         let file = p.lock().file(fd)?;
-        match file.inode().map(|n| &n.kind) {
-            Some(&Kind::File(data)) => data.get(off..).unwrap_or(&[]),
-            Some(Kind::Dir(_)) | None => return Err(EACCES),
+        match file.inode().map(|n| (n, &n.kind)) {
+            Some((n, Kind::File(_))) => n.contents(),
+            Some((_, Kind::Dir(_))) | None => return Err(EACCES),
             Some(_) => return Err(ENODEV),
         }
     };
+    let data = contents
+        .as_deref()
+        .and_then(|d| d.get(off..))
+        .unwrap_or(&[]);
     let mut p = p.lock();
     let root = arch::current_root();
     let addr = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {

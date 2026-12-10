@@ -233,3 +233,41 @@ fn free_table(table: u64, level: u8) {
     }
     unsafe { mm::free_frame(table) };
 }
+
+/// The user mappings of `root` as (start, end, protection), merging neighbouring pages
+/// with the same protection (/proc/pid/maps).
+pub fn user_regions(root: u64) -> alloc::vec::Vec<(usize, usize, Prot)> {
+    let mut out = alloc::vec::Vec::new();
+    collect(root, 4, 0, &mut out);
+    out
+}
+
+fn collect(table: u64, level: u8, base: usize, out: &mut alloc::vec::Vec<(usize, usize, Prot)>) {
+    let span = 1usize << (12 + 9 * (level as usize - 1));
+    for i in user_entries(level) {
+        let entry = &table_at(table)[i];
+        let flags = entry.flags();
+        if !flags.contains(F::PRESENT) {
+            continue;
+        }
+        let start = base + i * span;
+        if level > 1 {
+            collect(entry.addr().as_u64(), level - 1, start, out);
+            continue;
+        }
+        let user = flags.contains(F::USER_ACCESSIBLE);
+        let prot = Prot {
+            read: user,
+            write: user && flags.contains(F::WRITABLE),
+            exec: user && !flags.contains(F::NO_EXECUTE),
+        };
+        match out.last_mut() {
+            Some((_, end, p)) if *end == start && same(*p, prot) => *end += span,
+            _ => out.push((start, start + span, prot)),
+        }
+    }
+}
+
+fn same(a: Prot, b: Prot) -> bool {
+    (a.read, a.write, a.exec) == (b.read, b.write, b.exec)
+}

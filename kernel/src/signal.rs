@@ -112,6 +112,25 @@ impl SigState {
         *self.suspend_mask.lock() = None;
     }
 
+    /// Pending, blocked, ignored and caught (handled) signal sets, as /proc shows them.
+    pub fn sets(&self) -> [u64; 4] {
+        let (mut ignored, mut caught) = (0, 0);
+        for (i, a) in self.actions.lock().iter().enumerate() {
+            match a.handler {
+                SIG_DFL => {}
+                SIG_IGN => ignored |= 1 << i,
+                _ => caught |= 1 << i,
+            }
+        }
+        let pending = self.pending.load(Ordering::SeqCst);
+        [
+            pending,
+            self.blocked.load(Ordering::SeqCst),
+            ignored,
+            caught,
+        ]
+    }
+
     fn action(&self, sig: usize) -> Action {
         self.actions.lock()[sig - 1]
     }

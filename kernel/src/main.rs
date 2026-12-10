@@ -24,6 +24,7 @@ mod fs;
 mod heap;
 mod mm;
 mod process;
+mod procfs;
 mod sched;
 #[cfg(debug_assertions)]
 mod selftest;
@@ -119,7 +120,7 @@ extern "C" fn kmain() -> ! {
             .response()
             .and_then(|r| r.modules().first().copied());
         fs::unpack_initramfs(initramfs.expect("no initramfs (Limine module)").data());
-        fs::create_devices();
+        fs::mount_dev();
         // Like Linux, this thread becomes PID 1, and failing to start it is fatal.
         let errno = process::start_init("/init", &["HOME=/", "TERM=linux"]);
         panic!("cannot run /init: errno {errno}");
