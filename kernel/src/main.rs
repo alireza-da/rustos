@@ -6,7 +6,7 @@ extern crate alloc;
 
 use core::fmt::{self, Write};
 
-use limine::request::{BootloaderInfoRequest, BootloaderPerformanceRequest};
+use limine::request::{BootloaderInfoRequest, BootloaderPerformanceRequest, ModulesRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 // Defined before the modules so every module can use it. Holds the lock for the whole line.
@@ -18,12 +18,15 @@ macro_rules! println {
 }
 
 mod arch;
+mod elf;
 mod heap;
 mod mm;
+mod process;
 mod sched;
 #[cfg(debug_assertions)]
 mod selftest;
 mod sync;
+mod syscall;
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -41,6 +44,11 @@ static BOOTLOADER_INFO: BootloaderInfoRequest = BootloaderInfoRequest::new();
 #[unsafe(link_section = ".limine_requests")]
 static BOOT_PERF: BootloaderPerformanceRequest = BootloaderPerformanceRequest::new();
 
+/// The first user program (/init), loaded by Limine like an initramfs.
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULES: ModulesRequest = ModulesRequest::new();
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
@@ -52,14 +60,24 @@ struct Serial;
 
 impl Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            if b == b'\n' {
-                arch::putc(b'\r');
-            }
-            arch::putc(b);
-        }
+        put_bytes(s.as_bytes());
         Ok(())
     }
+}
+
+fn put_bytes(bytes: &[u8]) {
+    for &b in bytes {
+        if b == b'\n' {
+            arch::putc(b'\r');
+        }
+        arch::putc(b);
+    }
+}
+
+/// Raw bytes from user programs (stdout/stderr) to the console.
+pub fn console_write(bytes: &[u8]) {
+    let _guard = SERIAL.lock();
+    put_bytes(bytes);
 }
 
 #[unsafe(no_mangle)]
@@ -92,8 +110,14 @@ extern "C" fn kmain() -> ! {
     sched::spawn(move || {
         #[cfg(debug_assertions)]
         selftest::run();
-        // xtask's boot test waits for a line containing "kernel: init done".
         println!("kernel: init done in {} us", arch::now_us() - t0);
+        // Like Linux, this thread becomes PID 1, and failing to start it is fatal.
+        let init = MODULES
+            .response()
+            .and_then(|r| r.modules().first().copied());
+        let init = init.expect("no init program (Limine module)");
+        let err = process::exec(init.data(), "/init", &["/init"], &["HOME=/", "TERM=linux"]);
+        panic!("cannot run /init: {err}");
     });
     loop {
         sched::yield_now();

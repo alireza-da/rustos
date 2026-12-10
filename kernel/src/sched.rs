@@ -1,14 +1,18 @@
-//! Preemptive round-robin scheduler for kernel threads (single CPU).
+//! Preemptive round-robin scheduler for kernel and user threads (single CPU).
 //!
 //! The boot thread becomes the idle thread: it runs only when nothing else is ready.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use spin::Mutex;
+
 use crate::arch;
+use crate::process::Process;
 use crate::sync::IrqMutex;
 
 // shortcut: stacks come from the heap with no guard page, so an overflow corrupts the heap silently; map stacks with guard pages once there is a kernel virtual allocator.
@@ -21,6 +25,13 @@ struct Thread {
     id: u64,
     /// Saved stack pointer while switched out.
     rsp: usize,
+    /// Kernel stack top, used on entry from user mode. 0 for the idle thread.
+    kstack_top: usize,
+    /// User address space (page table root); 0 for kernel threads, which run in any.
+    root: u64,
+    /// User thread-local storage base (FS on x86_64).
+    tls: u64,
+    process: Option<Arc<Mutex<Process>>>,
     /// `None` for the idle thread, which runs on the bootloader's stack.
     _stack: Option<Box<[MaybeUninit<u8>]>>,
 }
@@ -51,21 +62,53 @@ pub fn init() {
     SCHED.lock().current = Some(Box::new(Thread {
         id: IDLE_ID,
         rsp: 0,
+        kstack_top: 0,
+        root: 0,
+        tls: 0,
+        process: None,
         _stack: None,
     }));
 }
 
 pub fn spawn(f: impl FnOnce() + Send + 'static) {
     let mut stack = Box::new_uninit_slice(STACK_SIZE);
-    let top = stack.as_mut_ptr() as usize + STACK_SIZE;
+    let top = (stack.as_mut_ptr() as usize + STACK_SIZE) & !15;
     let arg = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce() + Send>));
     let rsp = arch::init_thread_stack(top, arg as usize);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     SCHED.lock().ready.push_back(Box::new(Thread {
         id,
         rsp,
+        kstack_top: top,
+        root: 0,
+        tls: 0,
+        process: None,
         _stack: Some(stack),
     }));
+}
+
+pub fn current_id() -> u64 {
+    SCHED.lock().current.as_ref().map_or(IDLE_ID, |t| t.id)
+}
+
+pub fn current_process() -> Option<Arc<Mutex<Process>>> {
+    SCHED.lock().current.as_ref()?.process.clone()
+}
+
+/// Makes the current kernel thread a user process running in address space `root`.
+pub fn become_user(root: u64, process: Process) {
+    let mut s = SCHED.lock();
+    let t = s.current.as_mut().expect("scheduler not initialized");
+    t.root = root;
+    t.process = Some(Arc::new(Mutex::new(process)));
+    arch::activate(t.kstack_top, t.root, t.tls);
+}
+
+pub fn set_tls(tls: u64) {
+    let mut s = SCHED.lock();
+    let t = s.current.as_mut().expect("scheduler not initialized");
+    t.tls = tls;
+    arch::activate(t.kstack_top, t.root, t.tls);
 }
 
 pub fn yield_now() {
@@ -116,7 +159,7 @@ fn reschedule(exiting: bool) {
             return; // nothing else to run
         }
     };
-    let new_rsp = next.rsp;
+    let (new_rsp, kstack_top, root, tls) = (next.rsp, next.kstack_top, next.root, next.tls);
     let old = s.current.replace(next).expect("scheduler not initialized");
     // Park the old thread first, then point at its final home so the saved rsp lands there.
     let old_rsp: *mut usize = if exiting {
@@ -129,6 +172,7 @@ fn reschedule(exiting: bool) {
         &mut s.ready.back_mut().unwrap().rsp
     };
     drop(s);
+    arch::activate(kstack_top, root, tls);
     unsafe { arch::switch_context(old_rsp, new_rsp) };
     arch::irq_restore(irqs);
 }

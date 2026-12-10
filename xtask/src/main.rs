@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 const TARGET: &str = "x86_64-unknown-none";
+/// Target for user programs: ordinary static Linux binaries.
+const USER_TARGET: &str = "x86_64-unknown-linux-musl";
 const LIMINE_TAG: &str = "v11.4.1-binary";
 const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 const OVMF: &str = "/usr/share/ovmf/OVMF.fd";
-/// Must match the last line kmain prints.
-const BOOT_OK: &str = "kernel: init done";
+/// Printed by the kernel when /init (the hello program) exits cleanly.
+const BOOT_OK: &str = "user: pid 1 exited with status 0";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -46,12 +48,13 @@ fn sh(cmd: &mut Command) -> Result {
     Ok(())
 }
 
-/// Builds the kernel and packs it into a hybrid BIOS + UEFI bootable ISO.
+/// Builds the kernel and /init and packs them into a hybrid BIOS + UEFI bootable ISO.
 fn build(release: bool) -> Result<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let target = root.join("target");
 
-    let mut cargo = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut cargo = Command::new(&cargo_bin);
     cargo
         .current_dir(root)
         .args(["build", "-p", "kernel", "--target", TARGET]);
@@ -63,6 +66,15 @@ fn build(release: bool) -> Result<PathBuf> {
         .join(TARGET)
         .join(if release { "release" } else { "debug" })
         .join("kernel");
+    sh(Command::new(&cargo_bin).current_dir(root).args([
+        "build",
+        "-q",
+        "-p",
+        "hello",
+        "--release",
+        "--target",
+        USER_TARGET,
+    ]))?;
 
     // Directory name carries the tag, so bumping LIMINE_TAG refetches.
     let limine = target.join(format!("limine-{LIMINE_TAG}"));
@@ -90,6 +102,10 @@ fn build(release: bool) -> Result<PathBuf> {
     fs::create_dir_all(&boot)?;
     fs::create_dir_all(&efi)?;
     fs::copy(&kernel, iso_root.join("boot/kernel"))?;
+    fs::copy(
+        target.join(USER_TARGET).join("release/hello"),
+        iso_root.join("boot/init"),
+    )?;
     fs::copy(root.join("xtask/limine.conf"), boot.join("limine.conf"))?;
     for f in [
         "limine-bios.sys",
@@ -193,7 +209,7 @@ fn boot_test(iso: &Path) -> Result {
         if !ok {
             return Err(format!("{fw}: kernel did not reach {BOOT_OK:?}").into());
         }
-        println!("{fw}: boot ok in {elapsed:.0?} (QEMU start to kernel init done)");
+        println!("{fw}: boot ok in {elapsed:.0?} (QEMU start to /init exit)");
     }
     Ok(())
 }

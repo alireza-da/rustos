@@ -1,4 +1,5 @@
 use spin::LazyLock;
+use x86_64::PrivilegeLevel;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
@@ -33,19 +34,31 @@ extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
     println!("int3 at {:#x}", frame.instruction_pointer.as_u64());
 }
 
+/// A fault in user mode kills that process, never the kernel.
+fn kill_if_user(frame: &InterruptStackFrame, what: core::fmt::Arguments) {
+    if frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        let rip = frame.instruction_pointer.as_u64();
+        crate::syscall::kill(format_args!("{what} at rip {rip:#x}"));
+    }
+}
+
 extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
+    kill_if_user(&frame, format_args!("invalid opcode"));
     panic!("invalid opcode\n{frame:#?}");
 }
 
 extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u64) {
+    kill_if_user(&frame, format_args!("general protection fault"));
     panic!("general protection fault (error {code:#x})\n{frame:#?}");
 }
 
 extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
-    panic!(
-        "page fault at {:#x} ({code:?})\n{frame:#?}",
-        Cr2::read_raw()
+    let addr = Cr2::read_raw();
+    kill_if_user(
+        &frame,
+        format_args!("segmentation fault, address {addr:#x}"),
     );
+    panic!("page fault at {addr:#x} ({code:?})\n{frame:#?}");
 }
 
 extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _code: u64) -> ! {
