@@ -27,6 +27,7 @@ mod process;
 mod sched;
 #[cfg(debug_assertions)]
 mod selftest;
+mod signal;
 mod sync;
 mod syscall;
 

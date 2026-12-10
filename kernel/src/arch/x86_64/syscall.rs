@@ -25,6 +25,7 @@ pub mod nr {
     pub const BRK: usize = 12;
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
+    pub const RT_SIGRETURN: usize = 15;
     pub const IOCTL: usize = 16;
     pub const PREAD64: usize = 17;
     pub const READV: usize = 19;
@@ -33,6 +34,7 @@ pub mod nr {
     pub const PIPE: usize = 22;
     pub const DUP: usize = 32;
     pub const DUP2: usize = 33;
+    pub const PAUSE: usize = 34;
     pub const NANOSLEEP: usize = 35;
     pub const GETPID: usize = 39;
     pub const CLONE: usize = 56;
@@ -59,12 +61,15 @@ pub mod nr {
     pub const SETSID: usize = 112;
     pub const GETPGID: usize = 121;
     pub const GETSID: usize = 124;
+    pub const RT_SIGPENDING: usize = 127;
+    pub const RT_SIGSUSPEND: usize = 130;
     pub const SIGALTSTACK: usize = 131;
     pub const STATFS: usize = 137;
     pub const FSTATFS: usize = 138;
     pub const PRCTL: usize = 157;
     pub const ARCH_PRCTL: usize = 158;
     pub const GETTID: usize = 186;
+    pub const TKILL: usize = 200;
     pub const TIME: usize = 201;
     pub const GETDENTS64: usize = 217;
     pub const SET_TID_ADDRESS: usize = 218;
@@ -95,24 +100,23 @@ static mut USER_RSP: usize = 0;
 /// User registers saved by `entry`, in push order reversed.
 #[repr(C)]
 #[derive(Clone)]
-#[allow(dead_code)] // most fields are only touched by the entry asm
 pub struct UserRegs {
-    r15: usize,
-    r14: usize,
-    r13: usize,
-    r12: usize,
-    rbp: usize,
-    rbx: usize,
-    r9: usize,
-    r8: usize,
-    r10: usize,
-    rdx: usize,
-    rsi: usize,
-    rdi: usize,
-    rax: usize,
-    rflags: usize,
-    rip: usize,
-    rsp: usize,
+    pub(super) r15: usize,
+    pub(super) r14: usize,
+    pub(super) r13: usize,
+    pub(super) r12: usize,
+    pub(super) rbp: usize,
+    pub(super) rbx: usize,
+    pub(super) r9: usize,
+    pub(super) r8: usize,
+    pub(super) r10: usize,
+    pub(super) rdx: usize,
+    pub(super) rsi: usize,
+    pub(super) rdi: usize,
+    pub(super) rax: usize,
+    pub(super) rflags: usize,
+    pub(super) rip: usize,
+    pub(super) rsp: usize,
 }
 
 pub fn init() {
@@ -168,15 +172,29 @@ impl UserRegs {
     pub fn set_stack(&mut self, sp: usize) {
         self.rsp = sp;
     }
+
+    pub fn ret(&self) -> usize {
+        self.rax
+    }
+
+    /// Re-executes system call `nr` on return: back over the 2-byte `syscall` instruction.
+    pub fn restart(&mut self, nr: usize) {
+        self.rax = nr;
+        self.rip -= 2;
+    }
 }
 
 extern "C" fn handler(f: &mut UserRegs) {
     x86_64::instructions::interrupts::enable(); // syscalls are preemptible
-    let args = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
-    f.rax = crate::syscall::dispatch(f.rax, args, f) as usize;
+    let (nr, args) = (f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+    f.rax = crate::syscall::dispatch(nr, args, f) as usize;
+    crate::signal::on_syscall_return(f, nr);
     // SYSRET to a non-canonical rip faults in ring 0 on the user's stack (CVE-2012-0217).
     if f.rip >= super::USER_END {
-        crate::syscall::kill(format_args!("bad return address {:#x}", f.rip));
+        crate::signal::fatal(
+            crate::signal::SIGSEGV,
+            format_args!("bad return address {:#x}", f.rip),
+        );
     }
     // From `pop rsp` until sysretq the CPU is in ring 0 on the user stack: no interrupts.
     x86_64::instructions::interrupts::disable();
