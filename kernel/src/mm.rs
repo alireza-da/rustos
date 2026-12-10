@@ -41,12 +41,15 @@ struct Frames {
     free: Option<u64>,
     region: usize,
     next: u64,
+    /// Frames handed out and not yet freed.
+    used: u64,
 }
 
 static FRAMES: IrqMutex<Frames> = IrqMutex::new(Frames {
     free: None,
     region: 0,
     next: 0,
+    used: 0,
 });
 const LIST_END: u64 = u64::MAX;
 
@@ -55,6 +58,7 @@ pub fn alloc_frame() -> Option<u64> {
     if let Some(frame) = f.free {
         let next = unsafe { *(phys_to_virt(frame) as *const u64) };
         f.free = (next != LIST_END).then_some(next);
+        f.used += 1;
         return Some(frame);
     }
     let regions = regions();
@@ -62,6 +66,7 @@ pub fn alloc_frame() -> Option<u64> {
         let start = f.next.max(r.base);
         if r.type_ == MEMMAP_USABLE && start + PAGE_SIZE <= r.base + r.length {
             f.next = start + PAGE_SIZE;
+            f.used += 1;
             return Some(start);
         }
         f.region += 1;
@@ -75,4 +80,10 @@ pub unsafe fn free_frame(frame: u64) {
     let mut f = FRAMES.lock();
     unsafe { *(phys_to_virt(frame) as *mut u64) = f.free.unwrap_or(LIST_END) };
     f.free = Some(frame);
+    f.used -= 1;
+}
+
+/// Bytes of RAM currently allocated (kernel heap, page tables, user memory).
+pub fn used_bytes() -> u64 {
+    FRAMES.lock().used * PAGE_SIZE
 }

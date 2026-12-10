@@ -4,6 +4,9 @@
 # It ends in an interactive shell, which `cargo xtask test` drives through the console.
 set -e
 echo "init: busybox sh running as pid $$"
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
 /bin/hello one two
 test "$(echo hello | tr a-z A-Z)" = HELLO
 echo "init: $(ls /bin | wc -l) programs in /bin"
@@ -47,5 +50,49 @@ echo "init: signals work"
 test "$(/usr/bin/cat /init | head -n 1)" = "#!/bin/sh"
 test "$(/usr/bin/ls /bin | wc -l)" = "$(ls /bin | wc -l)"
 /usr/bin/ls /
+# Writable files: the root is a RAM filesystem, as on Linux, and /tmp is a tmpfs.
+cd /tmp
+echo one > a
+echo two >> a
+test "$(cat a)" = "$(printf 'one\ntwo')"
+mkdir -p d/e
+! mkdir d 2>/dev/null
+mv a d/e/b
+test "$(wc -l < d/e/b)" = 2
+ln d/e/b hard
+ln -s d/e/b soft
+test "$(head -n 1 soft)" = one
+test "$(readlink soft)" = d/e/b
+test "$(stat -c %h hard)" = 2
+chmod 600 hard
+test "$(stat -c %a d/e/b)" = 600
+: > hard
+test ! -s d/e/b
+! rmdir d 2>/dev/null
+rm -r d hard soft
+test -z "$(ls /tmp)"
+cp /bin/busybox /tmp/busybox
+test "$(/tmp/busybox echo copied)" = copied
+rm /tmp/busybox
+echo kept > /keep
+test "$(cat /keep)" = kept
+rm /keep
+cd /
+test "$(dd if=/dev/zero bs=512 count=2 2>/dev/null | wc -c)" = 1024
+test "$(head -c 8 /dev/urandom | wc -c)" = 8
+echo discarded > /dev/null
+! echo full 2>/dev/null > /dev/full
+# /proc and mounts.
+test "$(cat /proc/self/cmdline | tr '\0' ,)" = cat,/proc/self/cmdline,
+test "$(readlink /proc/$$/exe)" = /bin/busybox
+grep -q '^MemTotal:' /proc/meminfo
+grep -q '^tmpfs /tmp tmpfs ' /proc/mounts
+test "$(ps | wc -l)" -gt 2
+mount
+df
+free
+umount /tmp
+! grep -q ' /tmp ' /proc/mounts
+echo "init: files, devices and /proc work"
 echo "init: all checks passed, starting an interactive shell"
 exec sh -i

@@ -3,14 +3,16 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+
+use spin::Mutex;
 
 use crate::arch::Prot;
 use crate::elf::{self, PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
 use crate::file::{Fd, OpenFile};
-use crate::fs::{self, Kind};
+use crate::fs::{self, S_IFMT, S_IFREG};
 use crate::signal::{self, SIGCHLD, SigState};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{
@@ -19,7 +21,7 @@ use crate::syscall::errno::{
 use crate::{arch, mm, sched};
 
 pub const PAGE: usize = mm::PAGE_SIZE as usize;
-const STACK_TOP: usize = 0x0000_7fff_ffff_f000;
+pub const STACK_TOP: usize = 0x0000_7fff_ffff_f000;
 // shortcut: stack is mapped up front and cannot grow; add demand paging for stack growth.
 const STACK_SIZE: usize = 256 * 1024;
 /// Where static-pie executables are loaded (Linux's ELF_ET_DYN_BASE).
@@ -63,6 +65,13 @@ pub struct Process {
     pub cwd: String,
     /// Absolute path of the running program (/proc/self/exe).
     pub exe: String,
+    /// Program name (/proc/pid/comm): the file name exec was given, at most 15 bytes.
+    pub comm: String,
+    /// Arguments it was started with (/proc/self/cmdline).
+    pub args: Vec<String>,
+    /// Address space (page table root).
+    pub root: u64,
+    pub umask: u32,
     pub signals: Arc<SigState>,
 }
 
@@ -87,15 +96,20 @@ impl Process {
         self.fds[n] = fd;
     }
 
-    /// The child's copy at fork: same open files, directory and memory layout.
-    pub fn fork(&self) -> Process {
+    /// The child's copy at fork, in address space `root`: same open files, directory and
+    /// memory layout.
+    pub fn fork(&self, root: u64) -> Process {
         Process {
+            args: self.args.clone(),
+            root,
+            umask: self.umask,
             brk_start: self.brk_start,
             brk: self.brk,
             mmap_next: self.mmap_next,
             fds: self.fds.clone(),
             cwd: self.cwd.clone(),
             exe: self.exe.clone(),
+            comm: self.comm.clone(),
             signals: self.signals.fork(),
         }
     }
@@ -123,6 +137,9 @@ struct Entry {
     sid: u64,
     state: State,
     signals: Arc<SigState>,
+    process: Weak<Mutex<Process>>,
+    /// Creation time, microseconds since boot.
+    start_us: u64,
 }
 
 /// Every process not yet reaped, keyed by pid.
@@ -130,7 +147,9 @@ static TABLE: IrqMutex<BTreeMap<u64, Entry>> = IrqMutex::new(BTreeMap::new());
 
 /// Adds process `pid`, child of `ppid`, in its parent's process group and session
 /// (its own, for init).
-pub fn register(pid: u64, ppid: u64, signals: Arc<SigState>) {
+pub fn register(pid: u64, ppid: u64, process: &Arc<Mutex<Process>>) {
+    let signals = process.lock().signals.clone();
+    let (process, start_us) = (Arc::downgrade(process), arch::now_us());
     let mut table = TABLE.lock();
     let (pgid, sid) = table.get(&ppid).map_or((pid, pid), |e| (e.pgid, e.sid));
     let state = State::Running;
@@ -142,8 +161,48 @@ pub fn register(pid: u64, ppid: u64, signals: Arc<SigState>) {
             sid,
             state,
             signals,
+            process,
+            start_us,
         },
     );
+}
+
+/// What /proc shows about a process.
+pub struct Info {
+    pub ppid: u64,
+    pub pgid: u64,
+    pub sid: u64,
+    /// Linux state letter: R (running), S (sleeping or ready), T (stopped), Z (zombie).
+    pub state: char,
+    pub start_us: u64,
+    /// None once it has exited (its memory and files are gone).
+    pub process: Option<Arc<Mutex<Process>>>,
+    pub signals: Arc<SigState>,
+}
+
+/// Every process not yet reaped.
+pub fn pids() -> Vec<u64> {
+    TABLE.lock().keys().copied().collect()
+}
+
+pub fn info(pid: u64) -> Option<Info> {
+    let table = TABLE.lock();
+    let e = table.get(&pid)?;
+    let state = match e.state {
+        State::Zombie(_) => 'Z',
+        State::Stopped { .. } => 'T',
+        _ if pid == sched::current_id() => 'R',
+        _ => 'S',
+    };
+    Some(Info {
+        ppid: e.ppid,
+        pgid: e.pgid,
+        sid: e.sid,
+        state,
+        start_us: e.start_us,
+        process: e.process.upgrade(),
+        signals: e.signals.clone(),
+    })
 }
 
 pub fn ppid(pid: u64) -> u64 {
@@ -248,17 +307,21 @@ pub fn start_init(path: &str, env: &[&str]) -> usize {
         file: OpenFile::console(),
         cloexec: false,
     };
-    sched::become_user(Process {
+    let process = Arc::new(Mutex::new(Process {
         brk_start: 0,
         brk: 0,
         mmap_next: MMAP_BASE,
         fds: vec![Some(console.clone()), Some(console.clone()), Some(console)],
         cwd: "/".into(),
         exe: String::new(),
+        comm: String::new(),
+        args: Vec::new(),
+        root: 0,
+        umask: 0o022,
         signals: SigState::new(),
-    });
-    let signals = sched::current_process().unwrap().lock().signals.clone();
-    register(sched::current_id(), 0, signals);
+    }));
+    register(sched::current_id(), 0, &process);
+    sched::become_user(process);
     let env = env.iter().map(|s| s.to_string()).collect();
     execve(path, vec![path.to_string()], env)
 }
@@ -428,38 +491,38 @@ fn prepare_exec(
     env: Vec<String>,
 ) -> Result<(usize, usize), usize> {
     let p = sched::current_process().ok_or(EINVAL)?;
-    let (cwd, exe) = {
-        let p = p.lock();
-        (p.cwd.clone(), p.exe.clone())
-    };
-    // Busybox re-runs itself through /proc/self/exe; there is no /proc yet.
-    // shortcut: special-cased here until procfs exists.
-    let mut path = if path == "/proc/self/exe" {
-        exe
-    } else {
-        path.to_string()
-    };
+    let cwd = p.lock().cwd.clone();
+    let comm = path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(15)
+        .collect();
+    let mut path = path.to_string();
     // A script's interpreter may itself be a script, up to Linux's limit of 4 levels.
     for _ in 0..5 {
-        let node = fs::resolve(&cwd, &path, true)?;
-        let &Kind::File(data) = &node.kind else {
+        let (node, real) = fs::resolve_path(&cwd, &path, true)?;
+        let mode = node.mode();
+        let data = node.contents().filter(|_| mode & S_IFMT == S_IFREG);
+        let Some(data) = data.filter(|_| mode & 0o111 != 0) else {
             return Err(EACCES);
         };
-        if node.mode & 0o111 == 0 {
-            return Err(EACCES);
-        }
         if let Some(rest) = data.strip_prefix(b"#!") {
             args = shebang(rest, path, args)?;
             path = args[0].clone();
             continue;
         }
-        let img = load(data, &path, &args, &env)?;
+        let img = load(&data, &path, &args, &env)?;
         // Point of no return: the old program is gone from here on.
         arch::free_address_space(sched::replace_root(img.root));
         sched::set_tls(0);
         let mut p = p.lock();
         (p.brk_start, p.brk, p.mmap_next) = (img.brk, img.brk, img.mmap_next);
-        p.exe = fs::normalize(&cwd, &path);
+        p.exe = real;
+        p.comm = comm;
+        p.root = img.root;
+        p.args = args;
         p.signals.exec();
         for fd in p.fds.iter_mut() {
             if fd.as_ref().is_some_and(|f| f.cloexec) {
@@ -543,15 +606,12 @@ fn build(
             let name = image.get(p.offset..p.offset + p.filesz).ok_or(ENOEXEC)?;
             let name = name.strip_suffix(&[0]).unwrap_or(name);
             let name = core::str::from_utf8(name).map_err(|_| ENOEXEC)?;
-            let node = fs::resolve("/", name, true)?;
-            let &Kind::File(ld_image) = &node.kind else {
-                return Err(EACCES);
-            };
-            let ld = elf::parse(ld_image).map_err(|_| ENOEXEC)?;
+            let ld_image = fs::resolve("/", name, true)?.contents().ok_or(EACCES)?;
+            let ld = elf::parse(&ld_image).map_err(|_| ENOEXEC)?;
             if !ld.pie || ld.phdrs.iter().any(|p| p.kind == PT_INTERP) {
                 return Err(ENOEXEC);
             }
-            let ld_end = load_segments(&ld, ld_image, root, INTERP_BASE, MMAP_END)?;
+            let ld_end = load_segments(&ld, &ld_image, root, INTERP_BASE, MMAP_END)?;
             (INTERP_BASE + ld.entry, INTERP_BASE, page_up(ld_end))
         }
         None => (base + elf.entry, 0, MMAP_BASE),

@@ -87,12 +87,18 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) {
 
 /// User thread `id` of `process` in address space `root`, starting in user mode with `regs`
 /// and the caller's FPU state (fork).
-pub fn spawn_user(id: u64, regs: &arch::UserRegs, root: u64, tls: u64, process: Process) {
+pub fn spawn_user(
+    id: u64,
+    regs: &arch::UserRegs,
+    root: u64,
+    tls: u64,
+    process: Arc<Mutex<Process>>,
+) {
     let mut fpu = Box::<arch::FpuState>::default();
     arch::save_fpu(&mut fpu);
     let mut t = new_thread(id, fpu);
     t.rsp = arch::init_user_thread_stack(t.kstack_top, regs);
-    (t.root, t.tls, t.process) = (root, tls, Some(Arc::new(Mutex::new(process))));
+    (t.root, t.tls, t.process) = (root, tls, Some(process));
     SCHED.lock().ready.push_back(t);
 }
 
@@ -120,10 +126,10 @@ pub fn current_process() -> Option<Arc<Mutex<Process>>> {
 }
 
 /// Makes the current kernel thread a process (with no address space until it execs).
-pub fn become_user(process: Process) {
+pub fn become_user(process: Arc<Mutex<Process>>) {
     let mut s = SCHED.lock();
     let t = s.current.as_mut().expect("scheduler not initialized");
-    t.process = Some(Arc::new(Mutex::new(process)));
+    t.process = Some(process);
 }
 
 /// Switches the current thread to address space `root` (0: none) and returns the old one,
