@@ -4,8 +4,10 @@ mod idt;
 mod paging;
 mod syscall;
 
-pub use paging::{current_root, map_user, new_address_space, user_page};
-pub use syscall::{enter_user, nr};
+pub use paging::{
+    current_root, fork_address_space, free_address_space, map_user, new_address_space, user_page,
+};
+pub use syscall::{UserRegs, enter_user, nr};
 
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::Ordering;
@@ -82,7 +84,6 @@ pub fn init() {
 
 /// Installs a thread's CPU context on switch-in: its kernel entry stack, and for user
 /// threads its address space and TLS base. Kernel threads (root 0) run in any address space.
-// shortcut: user FPU/SSE registers are not saved across switches; add XSAVE before two user threads run.
 pub fn activate(kstack_top: usize, root: u64, tls: u64) {
     if kstack_top != 0 {
         gdt::set_kernel_stack(kstack_top);
@@ -147,6 +148,42 @@ pub fn init_thread_stack(top: usize, arg: usize) -> usize {
     let trampoline = thread_trampoline as *const () as usize;
     unsafe { frame.write([0, 0, 0, arg, 0, 0, trampoline]) };
     frame as usize
+}
+
+/// Lays out a new thread's stack so its first switch-in returns straight to user mode
+/// with `regs` (a forked child). Returns the initial stack pointer.
+pub fn init_user_thread_stack(top: usize, regs: &UserRegs) -> usize {
+    let at = (top & !0xF) - size_of::<UserRegs>();
+    unsafe { (at as *mut UserRegs).write(regs.clone()) };
+    // switch_context pops six registers, then returns into `restore` with rsp at `regs`.
+    let frame = (at - 7 * 8) as *mut [usize; 7];
+    unsafe { frame.write([0, 0, 0, 0, 0, 0, syscall::restore as *const () as usize]) };
+    frame as usize
+}
+
+/// User FPU/SSE registers (FXSAVE layout). The kernel is soft-float and never touches them,
+/// so they only change hands on thread switches.
+// shortcut: FXSAVE covers SSE only; switch to XSAVE when user programs need AVX.
+#[repr(C, align(16))]
+#[derive(Clone)]
+pub struct FpuState([u8; 512]);
+
+impl Default for FpuState {
+    /// Power-on state as Linux gives a new program: x87 control 0x37F, MXCSR 0x1F80.
+    fn default() -> Self {
+        let mut s = [0; 512];
+        s[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
+        s[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        FpuState(s)
+    }
+}
+
+pub fn save_fpu(state: &mut FpuState) {
+    unsafe { asm!("fxsave64 [{}]", in(reg) state.0.as_mut_ptr(), options(nostack)) }
+}
+
+pub fn restore_fpu(state: &FpuState) {
+    unsafe { asm!("fxrstor64 [{}]", in(reg) state.0.as_ptr(), options(nostack, readonly)) }
 }
 
 #[unsafe(naked)]

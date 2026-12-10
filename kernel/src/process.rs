@@ -1,9 +1,19 @@
 //! User processes: loading an ELF into a fresh address space and building the
 //! Linux initial stack (argc, argv, envp, auxv) exactly as Linux does.
 
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::elf::{self, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
+use crate::file::{Fd, OpenFile};
+use crate::fs::{self, Kind};
+use crate::sync::IrqMutex;
+use crate::syscall::errno::{
+    E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOENT, ENOEXEC, ENOMEM,
+};
 use crate::{arch, mm, sched};
 
 pub const PAGE: usize = mm::PAGE_SIZE as usize;
@@ -32,10 +42,137 @@ const AT_SECURE: usize = 23;
 const AT_RANDOM: usize = 25;
 const AT_EXECFN: usize = 31;
 
+/// Highest fd + 1, as RLIMIT_NOFILE reports.
+pub const MAX_FDS: usize = 1024;
+
 pub struct Process {
     pub brk_start: usize,
     pub brk: usize,
     pub mmap_next: usize,
+    pub fds: Vec<Option<Fd>>,
+    /// Absolute, normalized working directory.
+    pub cwd: String,
+    /// Absolute path of the running program (/proc/self/exe).
+    pub exe: String,
+}
+
+impl Process {
+    pub fn file(&self, fd: usize) -> Result<Arc<OpenFile>, usize> {
+        let fd = self.fds.get(fd).and_then(Option::as_ref).ok_or(EBADF)?;
+        Ok(fd.file.clone())
+    }
+
+    /// Installs `fd` at the lowest free number >= `min`.
+    pub fn add_fd(&mut self, fd: Fd, min: usize) -> Result<usize, usize> {
+        let n = (min..MAX_FDS).find(|&i| self.fds.get(i).is_none_or(Option::is_none));
+        let n = n.ok_or(if min >= MAX_FDS { EINVAL } else { EMFILE })?;
+        self.set_fd(n, Some(fd));
+        Ok(n)
+    }
+
+    pub fn set_fd(&mut self, n: usize, fd: Option<Fd>) {
+        if self.fds.len() <= n {
+            self.fds.resize(n + 1, None);
+        }
+        self.fds[n] = fd;
+    }
+
+    /// The child's copy at fork: same open files, directory and memory layout.
+    pub fn fork(&self) -> Process {
+        Process {
+            brk_start: self.brk_start,
+            brk: self.brk,
+            mmap_next: self.mmap_next,
+            fds: self.fds.clone(),
+            cwd: self.cwd.clone(),
+            exe: self.exe.clone(),
+        }
+    }
+}
+
+/// Parent and exit status of every process not yet reaped, keyed by pid.
+struct Entry {
+    ppid: u64,
+    /// Wait status once exited (a zombie).
+    status: Option<i32>,
+}
+
+static TABLE: IrqMutex<BTreeMap<u64, Entry>> = IrqMutex::new(BTreeMap::new());
+
+pub fn register(pid: u64, ppid: u64) {
+    TABLE.lock().insert(pid, Entry { ppid, status: None });
+}
+
+pub fn ppid(pid: u64) -> u64 {
+    TABLE.lock().get(&pid).map_or(0, |e| e.ppid)
+}
+
+/// Turns the calling kernel thread into PID 1 with the console on fds 0-2, then execs `path`.
+/// Returns only on failure, with the errno.
+pub fn start_init(path: &str, env: &[&str]) -> usize {
+    let console = Fd {
+        file: OpenFile::console(),
+        cloexec: false,
+    };
+    sched::become_user(Process {
+        brk_start: 0,
+        brk: 0,
+        mmap_next: MMAP_BASE,
+        fds: vec![Some(console.clone()), Some(console.clone()), Some(console)],
+        cwd: "/".into(),
+        exe: String::new(),
+    });
+    register(sched::current_id(), 0);
+    let env = env.iter().map(|s| s.to_string()).collect();
+    execve(path, vec![path.to_string()], env)
+}
+
+/// Waits for a child of `parent` (any if `pid` is -1 or 0) to exit and reaps it.
+/// Returns `(pid, wait status)`, or `(0, 0)` if `nohang` and none has exited yet.
+// shortcut: process groups are not tracked, so pid 0 and < -1 mean any child.
+pub fn wait(parent: u64, pid: isize, nohang: bool) -> Result<(u64, i32), usize> {
+    loop {
+        {
+            let mut table = TABLE.lock();
+            let mut children = table
+                .iter()
+                .filter(|&(&id, e)| e.ppid == parent && (pid <= 0 || id == pid as u64))
+                .peekable();
+            if children.peek().is_none() {
+                return Err(ECHILD);
+            }
+            if let Some((&id, e)) = children.find(|(_, e)| e.status.is_some()) {
+                let status = e.status.unwrap();
+                table.remove(&id);
+                return Ok((id, status));
+            }
+            if nohang {
+                return Ok((0, 0));
+            }
+        }
+        // shortcut: polls by yielding; add a wait queue woken on child exit.
+        sched::yield_now();
+    }
+}
+
+/// Ends the current process with wait status `status`: closes its files, frees its memory,
+/// hands its children to init and leaves a zombie for the parent to reap.
+pub fn exit(status: i32) -> ! {
+    let pid = sched::current_id();
+    if let Some(p) = sched::current_process() {
+        p.lock().fds.clear();
+    }
+    arch::free_address_space(sched::replace_root(0));
+    {
+        let mut table = TABLE.lock();
+        for e in table.values_mut().filter(|e| e.ppid == pid) {
+            e.ppid = 1;
+        }
+        if let Some(e) = table.get_mut(&pid) {
+            e.status = Some(status);
+        }
+    }
+    sched::exit()
 }
 
 pub fn page_up(x: usize) -> usize {
@@ -77,38 +214,130 @@ pub fn map(
     Ok(())
 }
 
-/// Replaces the calling kernel thread with the program in `image`, like execve().
-/// Returns only on failure, with the reason.
-// shortcut: on failure the half-built address space leaks; free it once processes are torn down.
-pub fn exec(image: &[u8], path: &str, args: &[&str], env: &[&str]) -> &'static str {
-    match load(image, path, args, env) {
+/// Replaces the current process's program with the one at `path`, like execve(): ELF
+/// executables, and `#!` scripts run by their interpreter. Returns only on failure, with the
+/// errno; the process is unchanged then.
+pub fn execve(path: &str, args: Vec<String>, env: Vec<String>) -> usize {
+    match prepare_exec(path, args, env) {
         Ok((entry, sp)) => unsafe { arch::enter_user(entry, sp) },
         Err(e) => e,
     }
 }
 
-fn load(
-    image: &[u8],
+/// Everything up to the jump to user mode, so all of it is dropped before that jump.
+fn prepare_exec(
     path: &str,
-    args: &[&str],
-    env: &[&str],
-) -> Result<(usize, usize), &'static str> {
-    let elf = elf::parse(image)?;
-    if elf.phdrs.iter().any(|p| p.kind == PT_INTERP) {
-        return Err("dynamically linked executable: needs the dynamic loader, not supported yet");
+    mut args: Vec<String>,
+    env: Vec<String>,
+) -> Result<(usize, usize), usize> {
+    let p = sched::current_process().ok_or(EINVAL)?;
+    let (cwd, exe) = {
+        let p = p.lock();
+        (p.cwd.clone(), p.exe.clone())
+    };
+    // Busybox re-runs itself through /proc/self/exe; there is no /proc yet.
+    // shortcut: special-cased here until procfs exists.
+    let mut path = if path == "/proc/self/exe" {
+        exe
+    } else {
+        path.to_string()
+    };
+    // A script's interpreter may itself be a script, up to Linux's limit of 4 levels.
+    for _ in 0..5 {
+        let node = fs::resolve(&cwd, &path, true)?;
+        let &Kind::File(data) = &node.kind else {
+            return Err(EACCES);
+        };
+        if node.mode & 0o111 == 0 {
+            return Err(EACCES);
+        }
+        if let Some(rest) = data.strip_prefix(b"#!") {
+            args = shebang(rest, path, args)?;
+            path = args[0].clone();
+            continue;
+        }
+        let img = load(data, &path, &args, &env)?;
+        // Point of no return: the old program is gone from here on.
+        arch::free_address_space(sched::replace_root(img.root));
+        sched::set_tls(0);
+        let mut p = p.lock();
+        (p.brk_start, p.brk, p.mmap_next) = (img.brk, img.brk, MMAP_BASE);
+        p.exe = fs::normalize(&cwd, &path);
+        for fd in p.fds.iter_mut() {
+            if fd.as_ref().is_some_and(|f| f.cloexec) {
+                *fd = None;
+            }
+        }
+        arch::restore_fpu(&arch::FpuState::default());
+        return Ok((img.entry, img.sp));
     }
+    Err(ELOOP)
+}
+
+/// Arguments for running script `path` (whose first line, after `#!`, is `line`) with
+/// `args`: interpreter, its optional single argument, the script path, then `args[1..]`.
+fn shebang(line: &[u8], path: String, args: Vec<String>) -> Result<Vec<String>, usize> {
+    let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
+    let line = core::str::from_utf8(&line[..end]).map_err(|_| ENOEXEC)?;
+    let line = line.trim_matches([' ', '\t', '\r']);
+    let (interp, arg) = match line.split_once([' ', '\t']) {
+        Some((i, a)) => (i, a.trim_matches([' ', '\t'])),
+        None => (line, ""),
+    };
+    if interp.is_empty() {
+        return Err(ENOEXEC);
+    }
+    let mut new = vec![interp.to_string()];
+    if !arg.is_empty() {
+        new.push(arg.to_string());
+    }
+    new.push(path);
+    new.extend(args.into_iter().skip(1));
+    Ok(new)
+}
+
+struct Image {
+    root: u64,
+    entry: usize,
+    sp: usize,
+    brk: usize,
+}
+
+/// Builds a new address space holding the ELF `image` and its initial stack.
+fn load(image: &[u8], path: &str, args: &[String], env: &[String]) -> Result<Image, usize> {
+    let elf = elf::parse(image).map_err(|_| ENOEXEC)?;
+    if elf.phdrs.iter().any(|p| p.kind == PT_INTERP) {
+        // shortcut: no dynamic loader yet; Linux would run the PT_INTERP program.
+        println!("exec: {path}: dynamically linked programs are not supported yet");
+        return Err(ENOENT);
+    }
+    let root = arch::new_address_space().ok_or(ENOMEM)?;
+    let img = build(&elf, image, root, path, args, env);
+    if img.is_err() {
+        arch::free_address_space(root);
+    }
+    img
+}
+
+fn build(
+    elf: &elf::Elf,
+    image: &[u8],
+    root: u64,
+    path: &str,
+    args: &[String],
+    env: &[String],
+) -> Result<Image, usize> {
     let base = if elf.pie { PIE_BASE } else { 0 };
-    let root = arch::new_address_space().ok_or("out of memory")?;
 
     let mut end = 0;
     let mut phdr_addr = None;
     for p in &elf.phdrs {
-        let start = base.checked_add(p.vaddr).ok_or("bad segment address")?;
+        let start = base.checked_add(p.vaddr).ok_or(ENOEXEC)?;
         match p.kind {
             PT_PHDR => phdr_addr = Some(start),
             PT_LOAD => {
                 let seg_end = start.checked_add(p.memsz).filter(|&e| e <= MMAP_BASE);
-                let seg_end = seg_end.ok_or("segment outside the program area")?;
+                let seg_end = seg_end.ok_or(ENOEXEC)?;
                 let data = &image[p.offset..p.offset + p.filesz];
                 map(
                     root,
@@ -117,7 +346,8 @@ fn load(
                     data,
                     p.flags & PF_W != 0,
                     p.flags & PF_X != 0,
-                )?;
+                )
+                .map_err(|_| ENOMEM)?;
                 if p.offset == 0 && phdr_addr.is_none() {
                     phdr_addr = Some(start + elf.phoff); // headers are mapped with the first segment
                 }
@@ -171,24 +401,20 @@ fn load(
     words.extend(auxv.iter().flat_map(|&(k, v)| [k, v]));
     let sp = (strings_base - words.len() * 8) & !15;
     if STACK_TOP - sp > STACK_SIZE / 4 {
-        return Err("argument list too long");
+        return Err(E2BIG);
     }
 
     let mut stack = Vec::with_capacity(STACK_TOP - sp);
     stack.extend(words.iter().flat_map(|w| w.to_le_bytes()));
     stack.resize(strings_base - sp, 0);
     stack.extend_from_slice(&strings);
-    map(root, STACK_TOP - STACK_SIZE, STACK_SIZE, &[], true, false)?;
-    map(root, sp, stack.len(), &stack, true, false)?;
+    map(root, STACK_TOP - STACK_SIZE, STACK_SIZE, &[], true, false).map_err(|_| ENOMEM)?;
+    map(root, sp, stack.len(), &stack, true, false).map_err(|_| ENOMEM)?;
 
-    let brk = page_up(end);
-    sched::become_user(
+    Ok(Image {
         root,
-        Process {
-            brk_start: brk,
-            brk,
-            mmap_next: MMAP_BASE,
-        },
-    );
-    Ok((base + elf.entry, sp))
+        entry: base + elf.entry,
+        sp,
+        brk: page_up(end),
+    })
 }
