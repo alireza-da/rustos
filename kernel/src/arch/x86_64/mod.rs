@@ -2,19 +2,29 @@ mod apic;
 mod gdt;
 mod idt;
 mod paging;
+mod syscall;
+
+pub use paging::{current_root, map_user, new_address_space, user_page};
+pub use syscall::{enter_user, nr};
 
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::Ordering;
 
 use limine::request::TscFrequencyRequest;
+use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
-use x86_64::registers::model_specific::{Efer, EferFlags};
+use x86_64::instructions::random::RdRand;
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+use x86_64::registers::model_specific::{Efer, EferFlags, FsBase};
 use x86_64::structures::paging::PageTableFlags as Flags;
 
 /// Kernel virtual layout. Limine places the HHDM (0xffff_8000_0000_0000 with 4-level paging)
 /// and the kernel image (top 2 GiB); these ranges sit above any HHDM under 64 TiB of RAM.
 pub const HEAP_BASE: usize = 0xffff_c000_0000_0000;
 const MMIO_BASE: usize = 0xffff_d000_0000_0000;
+/// User space is the lower canonical half.
+pub const USER_END: usize = 0x0000_8000_0000_0000;
+pub const ELF_MACHINE: u16 = 62; // EM_X86_64
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
@@ -52,12 +62,43 @@ pub fn early_init() {
     idt::init();
     // Needed for NO_EXECUTE mappings; every x86_64 CPU supports it.
     unsafe { Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE)) };
+    // SSE for user programs (the kernel itself is soft-float and never touches it).
+    unsafe {
+        Cr0::update(|f| {
+            f.remove(Cr0Flags::EMULATE_COPROCESSOR);
+            f.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        });
+        Cr4::update(|f| f.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE));
+    }
+    syscall::init();
 }
 
 /// Needs the frame allocator: maps the local APIC, starts the timer, enables interrupts.
 pub fn init() {
+    paging::init();
     apic::init(tsc_hz());
     interrupts::enable();
+}
+
+/// Installs a thread's CPU context on switch-in: its kernel entry stack, and for user
+/// threads its address space and TLS base. Kernel threads (root 0) run in any address space.
+// shortcut: user FPU/SSE registers are not saved across switches; add XSAVE before two user threads run.
+pub fn activate(kstack_top: usize, root: u64, tls: u64) {
+    if kstack_top != 0 {
+        gdt::set_kernel_stack(kstack_top);
+        unsafe { syscall::KERNEL_RSP = kstack_top };
+    }
+    if root != 0 {
+        paging::switch_root(root);
+        FsBase::write(VirtAddr::new(tls));
+    }
+}
+
+// shortcut: without RDRAND (e.g. QEMU's default CPU) this falls back to the TSC, which is guessable.
+pub fn random_u64() -> u64 {
+    RdRand::new()
+        .and_then(|r| r.get_u64())
+        .unwrap_or_else(|| rdtsc().wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29))
 }
 
 /// Disables interrupts; returns whether they were enabled.
