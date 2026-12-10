@@ -11,11 +11,14 @@ use crate::arch::{self, Prot, UserRegs, nr};
 use crate::file::{Fd, O_NONBLOCK, OpenFile, Target};
 use crate::fs::{self, Kind, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::process::{self, MAX_FDS, MMAP_BASE, MMAP_END, PAGE, Process, page_up};
-use crate::sched;
+use crate::{sched, signal};
 
 /// errno values (include/uapi/asm-generic/errno-base.h and errno.h).
 pub mod errno {
+    pub const EPERM: usize = 1;
     pub const ENOENT: usize = 2;
+    pub const ESRCH: usize = 3;
+    pub const EINTR: usize = 4;
     pub const E2BIG: usize = 7;
     pub const ENOEXEC: usize = 8;
     pub const EBADF: usize = 9;
@@ -38,6 +41,11 @@ pub mod errno {
     pub const ENAMETOOLONG: usize = 36;
     pub const ENOSYS: usize = 38;
     pub const ELOOP: usize = 40;
+    /// Kernel-internal (never seen by programs): restart the call after a signal unless its
+    /// handler lacks SA_RESTART, in which case the call fails with EINTR.
+    pub const ERESTARTSYS: usize = 512;
+    /// Kernel-internal: restart only if no handler ran, else fail with EINTR.
+    pub const ERESTARTNOHAND: usize = 514;
 }
 use errno::*;
 
@@ -57,13 +65,12 @@ const O_CLOEXEC: usize = 0o2000000;
 const PATH_MAX: usize = 4096;
 /// Total bytes of argv + envp execve accepts (Linux: a quarter of the stack limit).
 const ARG_MAX: usize = 128 * 1024;
-const SIGSEGV: i32 = 11;
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static BOOT_DATE: DateAtBootRequest = DateAtBootRequest::new();
 
-pub fn dispatch(n: usize, a: [usize; 6], regs: &UserRegs) -> isize {
+pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
     let cwd = AT_FDCWD as usize;
     let r = match n {
         nr::READ => read(a[0], a[1], a[2]),
@@ -105,20 +112,28 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &UserRegs) -> isize {
         nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
         nr::MUNMAP => munmap(a[0], a[1]),
         nr::MPROTECT => mprotect(a[0], a[1], a[2]),
-        // shortcut: signals are accepted and ignored until signal delivery exists; old state reads as default.
-        nr::RT_SIGACTION => zero_out(a[2], 24 + a[3]),
-        nr::RT_SIGPROCMASK => zero_out(a[2], a[3]),
+        nr::RT_SIGACTION => sigaction(a[0], a[1], a[2], a[3]),
+        nr::RT_SIGPROCMASK => sigprocmask(a[0], a[1], a[2], a[3]),
+        nr::RT_SIGRETURN => Ok(signal::sigreturn(regs)),
+        nr::RT_SIGSUSPEND => read_sigset(a[0], a[1]).and_then(|m| Err(signal::suspend(Some(m)))),
+        nr::PAUSE => Err(signal::suspend(None)),
+        nr::RT_SIGPENDING => copy_out(a[0], &signal::pending().to_le_bytes()[..a[1].min(8)]),
+        // shortcut: no alternate signal stacks; SA_ONSTACK handlers run on the normal stack.
         nr::SIGALTSTACK => sigaltstack(a[1]),
-        nr::KILL | nr::TGKILL => Ok(0),
+        nr::KILL => process::kill(caller(), a[0] as i32 as isize, a[1]).map(|_| 0),
+        nr::TKILL => thread_kill(a[0], a[1]),
+        nr::TGKILL => thread_kill(a[1], a[2]),
         nr::CLONE => fork(regs, a[0], a[1], a[2], a[3], a[4]),
         nr::FORK | nr::VFORK => fork(regs, 0, 0, 0, 0, 0),
         nr::EXECVE => execve(a[0], a[1], a[2]),
         nr::WAIT4 => wait4(a[0] as i32 as isize, a[1], a[2], a[3]),
         nr::EXIT | nr::EXIT_GROUP => exit(a[0] as i32 & 0xff),
         nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => Ok(pid()),
-        // shortcut: every process is its own process group and session.
-        nr::GETPGRP | nr::GETPGID | nr::GETSID | nr::SETSID => Ok(pid()),
-        nr::SETPGID => Ok(0),
+        nr::GETPGRP => process::group(caller()).map(|g| g.0 as usize),
+        nr::GETPGID => process::group(pid_or_caller(a[0])).map(|g| g.0 as usize),
+        nr::GETSID => process::group(pid_or_caller(a[0])).map(|g| g.1 as usize),
+        nr::SETPGID => process::setpgid(caller(), a[0] as u64, a[1] as u64).map(|_| 0),
+        nr::SETSID => process::setsid(caller()).map(|s| s as usize),
         nr::GETPPID => Ok(process::ppid(sched::current_id()) as usize),
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(0), // shortcut: everyone is root
         nr::UMASK => Ok(0o022), // shortcut: fixed umask until files can be created
@@ -144,11 +159,74 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &UserRegs) -> isize {
     }
 }
 
-/// Ends the current process after a fatal fault, like a signal Linux can't deliver.
-// shortcut: always reports SIGSEGV; pass the real signal (SIGILL, SIGFPE...) once signals exist.
-pub fn kill(why: core::fmt::Arguments) -> ! {
-    println!("user: pid {} killed: {why}", sched::current_id());
-    process::exit(SIGSEGV)
+fn caller() -> u64 {
+    sched::current_id()
+}
+
+fn pid_or_caller(pid: usize) -> u64 {
+    if pid as i32 == 0 {
+        caller()
+    } else {
+        pid as i32 as u64
+    }
+}
+
+/// tkill/tgkill: every process has one thread, whose id is the pid.
+fn thread_kill(tid: usize, sig: usize) -> Result {
+    if tid as i32 <= 0 {
+        return Err(EINVAL);
+    }
+    process::kill(caller(), tid as i32 as isize, sig).map(|_| 0)
+}
+
+fn read_sigset(ptr: usize, size: usize) -> core::result::Result<u64, usize> {
+    if size != 8 {
+        return Err(EINVAL);
+    }
+    Ok(u64::from_le_bytes(user_bytes(ptr, 8)?.try_into().unwrap()))
+}
+
+fn sigaction(sig: usize, act: usize, old: usize, size: usize) -> Result {
+    if size != 8 {
+        return Err(EINVAL);
+    }
+    let new = match act {
+        0 => None,
+        _ => {
+            let b = user_bytes(act, 32)?;
+            let w = |i: usize| usize::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+            Some(signal::Action {
+                handler: w(0),
+                flags: w(1),
+                restorer: w(2),
+                mask: w(3) as u64,
+            })
+        }
+    };
+    let prev = signal::set_action(sig, new)?;
+    if old != 0 {
+        let mut b = [0u8; 32];
+        for (i, w) in [prev.handler, prev.flags, prev.restorer, prev.mask as usize]
+            .into_iter()
+            .enumerate()
+        {
+            b[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        copy_out(old, &b)?;
+    }
+    Ok(0)
+}
+
+fn sigprocmask(how: usize, set: usize, old: usize, size: usize) -> Result {
+    let set = match set {
+        0 => None,
+        _ => Some(read_sigset(set, size)?),
+    };
+    let prev = signal::set_mask(how, set)?;
+    if old != 0 {
+        copy_out(old, &prev.to_le_bytes())?;
+    }
+    Ok(0)
 }
 
 fn exit(status: i32) -> ! {
@@ -186,7 +264,7 @@ fn check_user(ptr: usize, len: usize, write: bool) -> core::result::Result<(), u
     Ok(())
 }
 
-fn user_bytes<'a>(ptr: usize, len: usize) -> core::result::Result<&'a [u8], usize> {
+pub(crate) fn user_bytes<'a>(ptr: usize, len: usize) -> core::result::Result<&'a [u8], usize> {
     if len == 0 {
         return Ok(&[]);
     }
@@ -202,7 +280,7 @@ fn user_bytes_mut<'a>(ptr: usize, len: usize) -> core::result::Result<&'a mut [u
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
 }
 
-fn copy_out(ptr: usize, data: &[u8]) -> Result {
+pub(crate) fn copy_out(ptr: usize, data: &[u8]) -> Result {
     user_bytes_mut(ptr, data.len())?.copy_from_slice(data);
     Ok(0)
 }
@@ -440,10 +518,22 @@ fn nanosleep(clock: usize, flags: usize, req: usize, rem: usize) -> Result {
     } else {
         now().saturating_add(us)
     };
+    // shortcut: an interrupted sleep fails with EINTR even when no handler runs; Linux
+    // restarts it with the remaining time.
     while now() < deadline {
+        if signal::interrupted() {
+            if flags & TIMER_ABSTIME == 0 && rem != 0 {
+                let left = deadline - now().min(deadline);
+                let mut t = [0u8; 16];
+                t[..8].copy_from_slice(&(left / 1_000_000).to_le_bytes());
+                t[8..].copy_from_slice(&(left % 1_000_000 * 1000).to_le_bytes());
+                copy_out(rem, &t)?;
+            }
+            return Err(EINTR);
+        }
         sched::yield_now();
     }
-    zero_out(if flags & TIMER_ABSTIME != 0 { 0 } else { rem }, 16)
+    Ok(0)
 }
 
 fn getdents64(fd: usize, buf: usize, len: usize) -> Result {
@@ -701,7 +791,7 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
     } else {
         sched::tls()
     };
-    process::register(id, sched::current_id());
+    process::register(id, sched::current_id(), child.signals.clone());
     sched::spawn_user(id, &regs, root, tls, child);
     Ok(id as usize)
 }
@@ -715,8 +805,7 @@ fn execve(path: usize, argv: usize, envp: usize) -> Result {
 }
 
 fn wait4(pid: isize, status: usize, options: usize, rusage: usize) -> Result {
-    const WNOHANG: usize = 1;
-    let (child, st) = process::wait(sched::current_id(), pid, options & WNOHANG != 0)?;
+    let (child, st) = process::wait(sched::current_id(), pid, options)?;
     if child != 0 {
         if status != 0 {
             copy_out(status, &st.to_le_bytes())?;

@@ -4,9 +4,11 @@ use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
 use super::{apic, gdt};
+use crate::signal::{SIGFPE, SIGILL, SIGSEGV};
 
 static IDT: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
     let mut idt = InterruptDescriptorTable::new();
+    idt.divide_error.set_handler_fn(divide_error);
     idt.breakpoint.set_handler_fn(breakpoint);
     idt.invalid_opcode.set_handler_fn(invalid_opcode);
     idt.general_protection_fault
@@ -34,21 +36,30 @@ extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
     println!("int3 at {:#x}", frame.instruction_pointer.as_u64());
 }
 
-/// A fault in user mode kills that process, never the kernel.
-fn kill_if_user(frame: &InterruptStackFrame, what: core::fmt::Arguments) {
-    if frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+fn from_user(frame: &InterruptStackFrame) -> bool {
+    frame.code_segment.rpl() == PrivilegeLevel::Ring3
+}
+
+/// A fault in user mode kills that process with `sig`, never the kernel.
+fn kill_if_user(frame: &InterruptStackFrame, sig: usize, what: core::fmt::Arguments) {
+    if from_user(frame) {
         let rip = frame.instruction_pointer.as_u64();
-        crate::syscall::kill(format_args!("{what} at rip {rip:#x}"));
+        crate::signal::fatal(sig, format_args!("{what} at rip {rip:#x}"));
     }
 }
 
+extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
+    kill_if_user(&frame, SIGFPE, format_args!("divide error"));
+    panic!("divide error\n{frame:#?}");
+}
+
 extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
-    kill_if_user(&frame, format_args!("invalid opcode"));
+    kill_if_user(&frame, SIGILL, format_args!("invalid opcode"));
     panic!("invalid opcode\n{frame:#?}");
 }
 
 extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u64) {
-    kill_if_user(&frame, format_args!("general protection fault"));
+    kill_if_user(&frame, SIGSEGV, format_args!("general protection fault"));
     panic!("general protection fault (error {code:#x})\n{frame:#?}");
 }
 
@@ -56,6 +67,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
     let addr = Cr2::read_raw();
     kill_if_user(
         &frame,
+        SIGSEGV,
         format_args!("segmentation fault, address {addr:#x}"),
     );
     panic!("page fault at {addr:#x} ({code:?})\n{frame:#?}");
@@ -65,9 +77,12 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _code: u64) -
     panic!("double fault\n{frame:#?}");
 }
 
-extern "x86-interrupt" fn timer(_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn timer(frame: InterruptStackFrame) {
     apic::tick(); // EOI first: the scheduler may switch away before this handler returns
     crate::sched::tick();
+    if from_user(&frame) {
+        crate::signal::on_user_tick();
+    }
 }
 
 extern "x86-interrupt" fn ignore(_frame: InterruptStackFrame) {}

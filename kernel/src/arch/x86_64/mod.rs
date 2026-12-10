@@ -2,12 +2,14 @@ mod apic;
 mod gdt;
 mod idt;
 mod paging;
+mod signal;
 mod syscall;
 
 pub use paging::{
     Prot, current_root, fork_address_space, free_address_space, map_user, mapped_page,
     new_address_space, protect_user, unmap_user, user_page,
 };
+pub use signal::{enter_signal_handler, return_from_signal_handler};
 pub use syscall::{UserRegs, enter_user, nr};
 
 use core::arch::{asm, naked_asm};

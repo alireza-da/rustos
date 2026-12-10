@@ -14,6 +14,34 @@ for i in 1 2 3; do
     sh -c "exit $i" || status=$?
     test $status = $i
 done
+# Signals: default actions, handlers (trap), background jobs, stop and continue, SIGPIPE.
+status=0
+sh -c 'kill -TERM $$; sleep 5' || status=$?
+test $status = 143
+trap 'caught=yes' USR1
+kill -USR1 $$
+test "$caught" = yes
+trap - USR1
+sleep 10 &
+pid=$!
+kill $pid
+status=0
+wait $pid || status=$?
+test $status = 143
+sleep 1 &
+pid=$!
+kill -STOP $pid
+kill -CONT $pid
+wait $pid
+test "$(yes | head -n 1)" = y
+sh -c 'while :; do :; done' &
+pid=$!
+sleep 0.1
+kill $pid
+status=0
+wait $pid || status=$?
+test $status = 143
+echo "init: signals work"
 # Unmodified dynamically linked Ubuntu programs: ld.so, libc, libselinux, libpcre2.
 test "$(/usr/bin/cat /init | head -n 1)" = "#!/bin/sh"
 test "$(/usr/bin/ls /bin | wc -l)" = "$(ls /bin | wc -l)"

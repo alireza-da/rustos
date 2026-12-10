@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::sync::IrqMutex as Mutex;
 
 use crate::fs::{Device, Inode, Kind};
-use crate::sched;
-use crate::syscall::errno::{EAGAIN, EBADF, EINVAL, EISDIR, EPIPE, ESPIPE};
+use crate::syscall::errno::{EAGAIN, EBADF, EINVAL, EISDIR, EPIPE, ERESTARTSYS, ESPIPE};
+use crate::{sched, signal};
 
 const PIPE_CAPACITY: usize = 64 * 1024;
 pub const O_NONBLOCK: u32 = 0o4000;
@@ -101,6 +101,9 @@ impl OpenFile {
                 if self.nonblocking() {
                     return Err(EAGAIN);
                 }
+                if signal::interrupted() {
+                    return Err(ERESTARTSYS);
+                }
                 sched::yield_now();
             },
             Target::PipeWrite(_) => Err(EBADF),
@@ -121,8 +124,8 @@ impl OpenFile {
             Target::PipeWrite(pipe) => {
                 let mut done = 0;
                 while done < data.len() {
-                    // shortcut: should also raise SIGPIPE once signals exist.
                     if pipe.readers.load(Ordering::Acquire) == 0 {
+                        signal::send_self(signal::SIGPIPE);
                         return if done > 0 { Ok(done) } else { Err(EPIPE) };
                     }
                     {
@@ -134,6 +137,9 @@ impl OpenFile {
                     if done < data.len() {
                         if self.nonblocking() {
                             return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                        }
+                        if signal::interrupted() {
+                            return if done > 0 { Ok(done) } else { Err(ERESTARTSYS) };
                         }
                         sched::yield_now();
                     }

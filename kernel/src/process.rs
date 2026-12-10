@@ -11,8 +11,11 @@ use crate::arch::Prot;
 use crate::elf::{self, PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
 use crate::file::{Fd, OpenFile};
 use crate::fs::{self, Kind};
+use crate::signal::{self, SIGCHLD, SigState};
 use crate::sync::IrqMutex;
-use crate::syscall::errno::{E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOEXEC, ENOMEM};
+use crate::syscall::errno::{
+    E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOEXEC, ENOMEM, EPERM, ERESTARTSYS, ESRCH,
+};
 use crate::{arch, mm, sched};
 
 pub const PAGE: usize = mm::PAGE_SIZE as usize;
@@ -60,6 +63,7 @@ pub struct Process {
     pub cwd: String,
     /// Absolute path of the running program (/proc/self/exe).
     pub exe: String,
+    pub signals: Arc<SigState>,
 }
 
 impl Process {
@@ -92,25 +96,139 @@ impl Process {
             fds: self.fds.clone(),
             cwd: self.cwd.clone(),
             exe: self.exe.clone(),
+            signals: self.signals.fork(),
         }
     }
 }
 
-/// Parent and exit status of every process not yet reaped, keyed by pid.
-struct Entry {
-    ppid: u64,
-    /// Wait status once exited (a zombie).
-    status: Option<i32>,
+#[derive(Clone, Copy)]
+enum State {
+    Running,
+    /// Stopped by a signal; `reported` once a wait() with WUNTRACED has seen it.
+    Stopped {
+        sig: i32,
+        reported: bool,
+    },
+    Continued {
+        reported: bool,
+    },
+    /// Exited, with its wait status; removed when reaped.
+    Zombie(i32),
 }
 
+/// What other processes need to know about a process: family, group, state, signals.
+struct Entry {
+    ppid: u64,
+    pgid: u64,
+    sid: u64,
+    state: State,
+    signals: Arc<SigState>,
+}
+
+/// Every process not yet reaped, keyed by pid.
 static TABLE: IrqMutex<BTreeMap<u64, Entry>> = IrqMutex::new(BTreeMap::new());
 
-pub fn register(pid: u64, ppid: u64) {
-    TABLE.lock().insert(pid, Entry { ppid, status: None });
+/// Adds process `pid`, child of `ppid`, in its parent's process group and session
+/// (its own, for init).
+pub fn register(pid: u64, ppid: u64, signals: Arc<SigState>) {
+    let mut table = TABLE.lock();
+    let (pgid, sid) = table.get(&ppid).map_or((pid, pid), |e| (e.pgid, e.sid));
+    let state = State::Running;
+    table.insert(
+        pid,
+        Entry {
+            ppid,
+            pgid,
+            sid,
+            state,
+            signals,
+        },
+    );
 }
 
 pub fn ppid(pid: u64) -> u64 {
     TABLE.lock().get(&pid).map_or(0, |e| e.ppid)
+}
+
+/// Process group and session of `pid`.
+pub fn group(pid: u64) -> Result<(u64, u64), usize> {
+    TABLE.lock().get(&pid).map(|e| (e.pgid, e.sid)).ok_or(ESRCH)
+}
+
+/// setpgid: moves `pid` (0: the caller, or one of its children) into group `pgid`
+/// (0: its own), which must be in the same session.
+pub fn setpgid(caller: u64, pid: u64, pgid: u64) -> Result<(), usize> {
+    let pid = if pid == 0 { caller } else { pid };
+    let pgid = if pgid == 0 { pid } else { pgid };
+    let mut table = TABLE.lock();
+    let e = table.get(&pid).ok_or(ESRCH)?;
+    if pid != caller && e.ppid != caller {
+        return Err(ESRCH);
+    }
+    let sid = e.sid;
+    let group_exists = table.values().any(|x| x.pgid == pgid && x.sid == sid);
+    if sid == pid || (pgid != pid && !group_exists) {
+        return Err(EPERM);
+    }
+    table.get_mut(&pid).unwrap().pgid = pgid;
+    Ok(())
+}
+
+/// setsid: makes the caller the leader of a new session and process group.
+pub fn setsid(caller: u64) -> Result<u64, usize> {
+    let mut table = TABLE.lock();
+    if table.values().any(|e| e.pgid == caller) {
+        return Err(EPERM);
+    }
+    let e = table.get_mut(&caller).ok_or(ESRCH)?;
+    (e.pgid, e.sid) = (caller, caller);
+    Ok(caller)
+}
+
+/// Sends `sig` (0: none, just check) to the live processes selected as kill(2) does:
+/// `pid` > 0 that process, 0 the caller's group, -1 all but init and the caller,
+/// < -1 group `-pid`.
+pub fn kill(caller: u64, pid: isize, sig: usize) -> Result<(), usize> {
+    if sig > signal::NSIG {
+        return Err(EINVAL);
+    }
+    let table = TABLE.lock();
+    let my_group = table.get(&caller).map_or(0, |e| e.pgid);
+    let mut found = false;
+    for (&id, e) in table.iter() {
+        let hit = match pid {
+            p if p > 0 => id == p as u64,
+            0 => e.pgid == my_group,
+            -1 => id != 1 && id != caller,
+            p => e.pgid == p.unsigned_abs() as u64,
+        };
+        if hit && !matches!(e.state, State::Zombie(_)) {
+            found = true;
+            if sig != 0 {
+                signal::send(id, &e.signals, sig);
+            }
+        }
+    }
+    if found { Ok(()) } else { Err(ESRCH) }
+}
+
+/// Records that `pid` stopped with `sig` (None: continued) and tells its parent.
+pub fn set_stopped(pid: u64, sig: Option<i32>) {
+    let mut table = TABLE.lock();
+    let Some(e) = table.get_mut(&pid) else { return };
+    e.state = match sig {
+        Some(sig) => State::Stopped {
+            sig,
+            reported: false,
+        },
+        None => State::Continued { reported: false },
+    };
+    let ppid = e.ppid;
+    if let Some(parent) = table.get(&ppid)
+        && parent.signals.wants_stop_notice()
+    {
+        signal::send(ppid, &parent.signals, SIGCHLD);
+    }
 }
 
 /// Turns the calling kernel thread into PID 1 with the console on fds 0-2, then execs `path`.
@@ -127,34 +245,74 @@ pub fn start_init(path: &str, env: &[&str]) -> usize {
         fds: vec![Some(console.clone()), Some(console.clone()), Some(console)],
         cwd: "/".into(),
         exe: String::new(),
+        signals: SigState::new(),
     });
-    register(sched::current_id(), 0);
+    let signals = sched::current_process().unwrap().lock().signals.clone();
+    register(sched::current_id(), 0, signals);
     let env = env.iter().map(|s| s.to_string()).collect();
     execve(path, vec![path.to_string()], env)
 }
 
-/// Waits for a child of `parent` (any if `pid` is -1 or 0) to exit and reaps it.
-/// Returns `(pid, wait status)`, or `(0, 0)` if `nohang` and none has exited yet.
-// shortcut: process groups are not tracked, so pid 0 and < -1 mean any child.
-pub fn wait(parent: u64, pid: isize, nohang: bool) -> Result<(u64, i32), usize> {
+/// wait4: waits for a child of `parent` selected by `pid` (as in kill(2), but -1 is any
+/// child) to exit, or with WUNTRACED/WCONTINUED to stop or continue. Returns
+/// `(pid, wait status)`, or `(0, 0)` with WNOHANG if none has changed yet.
+pub fn wait(parent: u64, pid: isize, options: usize) -> Result<(u64, i32), usize> {
+    const WNOHANG: usize = 1;
+    const WUNTRACED: usize = 2;
+    const WCONTINUED: usize = 8;
     loop {
         {
             let mut table = TABLE.lock();
-            let mut children = table
-                .iter()
-                .filter(|&(&id, e)| e.ppid == parent && (pid <= 0 || id == pid as u64))
-                .peekable();
-            if children.peek().is_none() {
-                return Err(ECHILD);
+            let my_group = table.get(&parent).map_or(0, |e| e.pgid);
+            let mut any = false;
+            let mut found = None;
+            for (&id, e) in table.iter_mut() {
+                let selected = e.ppid == parent
+                    && match pid {
+                        p if p > 0 => id == p as u64,
+                        0 => e.pgid == my_group,
+                        -1 => true,
+                        p => e.pgid == p.unsigned_abs() as u64,
+                    };
+                if !selected {
+                    continue;
+                }
+                any = true;
+                found = match e.state {
+                    State::Zombie(status) => Some((id, status, true)),
+                    State::Stopped {
+                        sig,
+                        reported: false,
+                    } if options & WUNTRACED != 0 => {
+                        e.state = State::Stopped {
+                            sig,
+                            reported: true,
+                        };
+                        Some((id, sig << 8 | 0x7f, false))
+                    }
+                    State::Continued { reported: false } if options & WCONTINUED != 0 => {
+                        e.state = State::Continued { reported: true };
+                        Some((id, 0xffff, false))
+                    }
+                    _ => continue,
+                };
+                break;
             }
-            if let Some((&id, e)) = children.find(|(_, e)| e.status.is_some()) {
-                let status = e.status.unwrap();
-                table.remove(&id);
+            if let Some((id, status, reap)) = found {
+                if reap {
+                    table.remove(&id);
+                }
                 return Ok((id, status));
             }
-            if nohang {
+            if !any {
+                return Err(ECHILD);
+            }
+            if options & WNOHANG != 0 {
                 return Ok((0, 0));
             }
+        }
+        if signal::interrupted() {
+            return Err(ERESTARTSYS);
         }
         // shortcut: polls by yielding; add a wait queue woken on child exit.
         sched::yield_now();
@@ -162,7 +320,8 @@ pub fn wait(parent: u64, pid: isize, nohang: bool) -> Result<(u64, i32), usize> 
 }
 
 /// Ends the current process with wait status `status`: closes its files, frees its memory,
-/// hands its children to init and leaves a zombie for the parent to reap.
+/// hands its children to init and leaves a zombie for the parent to reap (unless the parent
+/// ignores SIGCHLD), then sends the parent SIGCHLD.
 pub fn exit(status: i32) -> ! {
     let pid = sched::current_id();
     if let Some(p) = sched::current_process() {
@@ -174,8 +333,19 @@ pub fn exit(status: i32) -> ! {
         for e in table.values_mut().filter(|e| e.ppid == pid) {
             e.ppid = 1;
         }
-        if let Some(e) = table.get_mut(&pid) {
-            e.status = Some(status);
+        let ppid = table.get(&pid).map_or(0, |e| e.ppid);
+        match table.get(&ppid).map(|p| p.signals.clone()) {
+            Some(parent) => {
+                if parent.reaps_children() {
+                    table.remove(&pid);
+                } else if let Some(e) = table.get_mut(&pid) {
+                    e.state = State::Zombie(status);
+                }
+                signal::send(ppid, &parent, SIGCHLD);
+            }
+            None => {
+                table.remove(&pid); // no parent left to reap it
+            }
         }
     }
     sched::exit()
@@ -280,6 +450,7 @@ fn prepare_exec(
         let mut p = p.lock();
         (p.brk_start, p.brk, p.mmap_next) = (img.brk, img.brk, img.mmap_next);
         p.exe = fs::normalize(&cwd, &path);
+        p.signals.exec();
         for fd in p.fds.iter_mut() {
             if fd.as_ref().is_some_and(|f| f.cloexec) {
                 *fd = None;
