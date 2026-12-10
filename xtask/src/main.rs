@@ -1,6 +1,6 @@
 //! Host build tool: `cargo xtask <build|run|test> [--release] [--uefi]`.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -18,6 +18,30 @@ const BUSYBOX: &str = "/usr/bin/busybox";
 /// Dynamically linked host programs (GNU coreutils), copied with their shared libraries and
 /// ld.so to test dynamic linking.
 const DYNAMIC: &[&str] = &["/usr/bin/cat", "/usr/bin/ls"];
+/// What the boot test types on the console, each once a line containing the trigger has
+/// appeared and a short pause has passed (so the shell has started the command before ^C
+/// or ^Z). Text after ^C waits for its echo: typed at once, the dying foreground program
+/// could read it first, as on Linux. Drives the interactive shell /init ends in: line input, ^C and ^Z on foreground
+/// jobs, `fg`, and finally `exit 0`, which produces BOOT_OK.
+const CONSOLE_SCRIPT: &[(&str, &str)] = &[
+    (
+        "starting an interactive shell",
+        "read -r x; echo \"got [$x]\"\n",
+    ),
+    ("got [$x]", "hello tty\n"),
+    ("got [hello tty]", "echo c$((1+1))c; /usr/bin/cat\n"),
+    ("c2c", "\x03"),
+    ("^C", "echo back $((1+1))\n"),
+    ("back 2", "echo z$((1+1))z; /usr/bin/cat\n"),
+    ("z2z", "\x1a"),
+    ("Stopped", "fg\n"),
+    ("usr/bin/cat", "meow\n"),
+    ("meow", "\x03"),
+    ("^C", "echo $((6*7))\n"),
+    ("42", "exit 0\n"),
+];
+/// First line /init prints: the boot time reported is QEMU start to here.
+const USER_STARTED: &str = "init: busybox sh running";
 /// Printed by the kernel when /init (rootfs/init, run by busybox sh) exits cleanly.
 const BOOT_OK: &str = "user: pid 1 exited with status 0";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -254,8 +278,11 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
         "q35",
         "-m",
         "256M",
+        // signal=off: ^C goes to the guest, not to QEMU.
+        "-chardev",
+        "stdio,id=console,signal=off",
         "-serial",
-        "stdio",
+        "chardev:console",
         "-display",
         "none",
         "-no-reboot",
@@ -274,7 +301,12 @@ fn boot_test(iso: &Path) -> Result {
     for uefi in [false, true] {
         let fw = if uefi { "UEFI" } else { "BIOS" };
         let start = Instant::now();
-        let mut child = qemu(iso, uefi).stdout(Stdio::piped()).spawn()?;
+        let mut child = qemu(iso, uefi)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut script = CONSOLE_SCRIPT.iter().peekable();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -284,15 +316,25 @@ fn boot_test(iso: &Path) -> Result {
                 }
             }
         });
+        let mut user_start = None;
         let ok = loop {
             match rx.recv_timeout(BOOT_TIMEOUT.saturating_sub(start.elapsed())) {
                 Ok(line) => {
                     let line = strip_ansi(&line);
+                    if user_start.is_none() && line.contains(USER_STARTED) {
+                        user_start = Some(start.elapsed());
+                    }
                     if !line.trim().is_empty() {
                         println!("  {}", line.trim());
                     }
                     if line.contains(BOOT_OK) {
                         break true;
+                    }
+                    if let Some((_, input)) = script.next_if(|(trigger, _)| line.contains(trigger))
+                    {
+                        thread::sleep(Duration::from_millis(500));
+                        stdin.write_all(input.as_bytes())?;
+                        stdin.flush()?;
                     }
                     if line.contains("kernel panic") {
                         // Keep reading briefly so the panic message and frame get printed.
@@ -311,7 +353,10 @@ fn boot_test(iso: &Path) -> Result {
         if !ok {
             return Err(format!("{fw}: kernel did not reach {BOOT_OK:?}").into());
         }
-        println!("{fw}: boot ok in {elapsed:.0?} (QEMU start to /init exit)");
+        let user_start = user_start.ok_or(format!("{fw}: {USER_STARTED:?} never printed"))?;
+        println!(
+            "{fw}: boot ok: /init started {user_start:.0?} after QEMU start, test done in {elapsed:.0?}"
+        );
     }
     Ok(())
 }

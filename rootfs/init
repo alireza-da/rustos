@@ -1,6 +1,7 @@
 #!/bin/sh
 # First user program: unmodified busybox sh checking what Linux programs rely on.
 # Any failing command ends it with a nonzero status (set -e), which fails the boot test.
+# It ends in an interactive shell, which `cargo xtask test` drives through the console.
 set -e
 echo "init: busybox sh running as pid $$"
 /bin/hello one two
@@ -46,4 +47,5 @@ echo "init: signals work"
 test "$(/usr/bin/cat /init | head -n 1)" = "#!/bin/sh"
 test "$(/usr/bin/ls /bin | wc -l)" = "$(ls /bin | wc -l)"
 /usr/bin/ls /
-echo "init: all checks passed"
+echo "init: all checks passed, starting an interactive shell"
+exec sh -i

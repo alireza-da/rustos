@@ -212,6 +212,16 @@ pub fn kill(caller: u64, pid: isize, sig: usize) -> Result<(), usize> {
     if found { Ok(()) } else { Err(ESRCH) }
 }
 
+/// Sends `sig` to every live process in group `pgid` (the terminal's foreground group).
+pub fn kill_group(pgid: u64, sig: usize) {
+    let table = TABLE.lock();
+    for (&id, e) in table.iter() {
+        if e.pgid == pgid && !matches!(e.state, State::Zombie(_)) {
+            signal::send(id, &e.signals, sig);
+        }
+    }
+}
+
 /// Records that `pid` stopped with `sig` (None: continued) and tells its parent.
 pub fn set_stopped(pid: u64, sig: Option<i32>) {
     let mut table = TABLE.lock();

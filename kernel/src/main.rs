@@ -30,6 +30,7 @@ mod selftest;
 mod signal;
 mod sync;
 mod syscall;
+mod tty;
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -63,14 +64,14 @@ struct Serial;
 
 impl Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        put_bytes(s.as_bytes());
+        put_bytes(s.as_bytes(), true);
         Ok(())
     }
 }
 
-fn put_bytes(bytes: &[u8]) {
+fn put_bytes(bytes: &[u8], crlf: bool) {
     for &b in bytes {
-        if b == b'\n' {
+        if crlf && b == b'\n' {
             arch::putc(b'\r');
         }
         arch::putc(b);
@@ -78,9 +79,9 @@ fn put_bytes(bytes: &[u8]) {
 }
 
 /// Raw bytes from user programs (stdout/stderr) to the console.
-pub fn console_write(bytes: &[u8]) {
+pub fn console_write(bytes: &[u8], crlf: bool) {
     let _guard = SERIAL.lock();
-    put_bytes(bytes);
+    put_bytes(bytes, crlf);
 }
 
 #[unsafe(no_mangle)]
