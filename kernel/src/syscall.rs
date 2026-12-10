@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use limine::request::DateAtBootRequest;
 
-use crate::arch::{self, UserRegs, nr};
+use crate::arch::{self, Prot, UserRegs, nr};
 use crate::file::{Fd, O_NONBLOCK, OpenFile, Target};
 use crate::fs::{self, Kind, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::process::{self, MAX_FDS, MMAP_BASE, MMAP_END, PAGE, Process, page_up};
@@ -74,10 +74,17 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &UserRegs) -> isize {
         nr::OPENAT => openat(a[0], a[1], a[2]),
         nr::CLOSE => close(a[0]),
         nr::LSEEK => with_file(a[0], |f| f.seek(a[1] as i64, a[2])),
-        nr::STAT => fstatat(cwd, a[0], a[1], 0),
-        nr::LSTAT => fstatat(cwd, a[0], a[1], AT_SYMLINK_NOFOLLOW),
-        nr::FSTAT => fstat(a[0], a[1]),
-        nr::NEWFSTATAT => fstatat(a[0], a[1], a[2], a[3]),
+        nr::STAT => stat(cwd, a[0], 0, None, a[1], false),
+        nr::LSTAT => stat(cwd, a[0], AT_SYMLINK_NOFOLLOW, None, a[1], false),
+        nr::FSTAT => stat(AT_FDCWD as usize, 0, AT_EMPTY_PATH, Some(a[0]), a[1], false),
+        nr::NEWFSTATAT => stat(a[0], a[1], a[3], None, a[2], false),
+        nr::STATX => stat(a[0], a[1], a[2], None, a[4], true),
+        nr::PREAD64 => pread(a[0], a[1], a[2], a[3]),
+        nr::STATFS => statfs(Some(a[0]), None, a[1]),
+        nr::FSTATFS => statfs(None, Some(a[0]), a[1]),
+        nr::FADVISE64 => with_file(a[0], |_| Ok(0)), // advice only
+        nr::NANOSLEEP => nanosleep(0, 0, a[0], a[1]),
+        nr::CLOCK_NANOSLEEP => nanosleep(a[0], a[1], a[2], a[3]),
         nr::GETDENTS64 => getdents64(a[0], a[1], a[2]),
         nr::PIPE => pipe(a[0], 0),
         nr::PIPE2 => pipe(a[0], a[1]),
@@ -95,9 +102,9 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &UserRegs) -> isize {
         nr::POLL => poll(a[0], a[1]),
         nr::IOCTL => Err(ENOTTY), // shortcut: no terminals yet, so programs see no tty
         nr::BRK => Ok(brk(a[0])),
-        nr::MMAP => mmap(a[1], a[2], a[3]),
-        // shortcut: munmap/mprotect succeed without unmapping or changing protection; implement with demand paging.
-        nr::MUNMAP | nr::MPROTECT => Ok(0),
+        nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
+        nr::MUNMAP => munmap(a[0], a[1]),
+        nr::MPROTECT => mprotect(a[0], a[1], a[2]),
         // shortcut: signals are accepted and ignored until signal delivery exists; old state reads as default.
         nr::RT_SIGACTION => zero_out(a[2], 24 + a[3]),
         nr::RT_SIGPROCMASK => zero_out(a[2], a[3]),
@@ -161,7 +168,8 @@ fn current() -> core::result::Result<Arc<spin::Mutex<Process>>, usize> {
 
 /// Checks `[ptr, ptr + len)` is mapped user memory (writable if `write`), so a process can't make
 /// the kernel read or write kernel memory, or fault on an unmapped page.
-// shortcut: check-then-use is only safe while processes are single-threaded and munmap is a no-op.
+// shortcut: check-then-use is only safe while processes are single-threaded (nothing else can
+// unmap the memory meanwhile); switch to fault-tolerant copies before adding threads.
 fn check_user(ptr: usize, len: usize, write: bool) -> core::result::Result<(), usize> {
     let end = ptr
         .checked_add(len)
@@ -339,25 +347,103 @@ fn close(fd: usize) -> Result {
     Ok(0)
 }
 
-fn fstat(fd: usize, buf: usize) -> Result {
-    let file = current()?.lock().file(fd)?;
-    copy_out(buf, &crate::file::stat_bytes(file.inode().map(|n| &**n)))
-}
-
-fn fstatat(dirfd: usize, path: usize, buf: usize, flags: usize) -> Result {
-    let path = user_path(path)?;
+/// All the stat calls: `fd` (fstat), or `path` relative to `dirfd` (an empty path with
+/// AT_EMPTY_PATH means `dirfd` itself). Writes `struct statx` if `statx`, else `struct stat`.
+fn stat(
+    dirfd: usize,
+    path: usize,
+    flags: usize,
+    fd: Option<usize>,
+    buf: usize,
+    statx: bool,
+) -> Result {
+    let path = match fd {
+        Some(_) => String::new(),
+        None => user_path(path)?,
+    };
     let empty = path.is_empty() && flags & AT_EMPTY_PATH != 0;
-    if empty && dirfd as i32 != AT_FDCWD {
-        return fstat(dirfd, buf);
-    }
+    let fd = fd.or((empty && dirfd as i32 != AT_FDCWD).then_some(dirfd));
     let node = {
         let p = current()?;
         let p = p.lock();
-        let base = base_dir(&p, dirfd, &path)?;
-        let path = if empty { "." } else { &path };
-        fs::resolve(&base, path, flags & AT_SYMLINK_NOFOLLOW == 0)?
+        match fd {
+            Some(fd) => p.file(fd)?.inode().cloned(), // None: a pipe
+            None => {
+                let base = base_dir(&p, dirfd, &path)?;
+                let path = if empty { "." } else { &path };
+                Some(fs::resolve(&base, path, flags & AT_SYMLINK_NOFOLLOW == 0)?)
+            }
+        }
     };
-    copy_out(buf, &crate::file::stat_bytes(Some(&node)))
+    if statx {
+        copy_out(buf, &crate::file::statx_bytes(node.as_deref()))
+    } else {
+        copy_out(buf, &crate::file::stat_bytes(node.as_deref()))
+    }
+}
+
+/// Every path is in the one read-only in-memory filesystem; reports it like Linux's ramfs.
+fn statfs(path: Option<usize>, fd: Option<usize>, buf: usize) -> Result {
+    const RAMFS_MAGIC: u64 = 0x8584_58f6;
+    const ST_RDONLY: u64 = 1;
+    if let Some(path) = path {
+        let path = user_path(path)?;
+        let cwd = current()?.lock().cwd.clone();
+        fs::resolve(&cwd, &path, true)?;
+    }
+    if let Some(fd) = fd {
+        current()?.lock().file(fd)?;
+    }
+    // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen,
+    // frsize, flags, spare[4].
+    let mut s = [0u8; 120];
+    for (i, v) in [
+        (0, RAMFS_MAGIC),
+        (8, 4096),
+        (64, 255),
+        (72, 4096),
+        (80, ST_RDONLY),
+    ] {
+        s[i..i + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    copy_out(buf, &s)
+}
+
+fn pread(fd: usize, buf: usize, len: usize, offset: usize) -> Result {
+    let buf = user_bytes_mut(buf, len)?;
+    with_file(fd, |f| f.pread(buf, offset))
+}
+
+/// nanosleep and clock_nanosleep (TIMER_ABSTIME: `req` is a deadline on `clock`).
+// shortcut: sleeps by yielding; add timer-driven wakeups.
+fn nanosleep(clock: usize, flags: usize, req: usize, rem: usize) -> Result {
+    const CLOCK_REALTIME: usize = 0;
+    const TIMER_ABSTIME: usize = 1;
+    let t = user_bytes(req, 16)?;
+    let secs = i64::from_le_bytes(t[..8].try_into().unwrap());
+    let nsecs = i64::from_le_bytes(t[8..].try_into().unwrap());
+    if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
+        return Err(EINVAL);
+    }
+    let us = (secs as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(nsecs as u64 / 1000);
+    let now = || {
+        if clock == CLOCK_REALTIME {
+            realtime_us()
+        } else {
+            arch::now_us()
+        }
+    };
+    let deadline = if flags & TIMER_ABSTIME != 0 {
+        us
+    } else {
+        now().saturating_add(us)
+    };
+    while now() < deadline {
+        sched::yield_now();
+    }
+    zero_out(if flags & TIMER_ABSTIME != 0 { 0 } else { rem }, 16)
 }
 
 fn getdents64(fd: usize, buf: usize, len: usize) -> Result {
@@ -605,7 +691,7 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
         regs.set_stack(sp);
     }
     if flags & CLONE_CHILD_SETTID != 0 {
-        let _ = process::map(root, ctid, 4, &(id as u32).to_le_bytes(), true, false);
+        let _ = process::map(root, ctid, 4, &(id as u32).to_le_bytes(), process::RW);
     }
     if flags & CLONE_PARENT_SETTID != 0 {
         let _ = copy_out(ptid, &(id as u32).to_le_bytes());
@@ -732,8 +818,7 @@ fn brk(addr: usize) -> usize {
             from,
             page_up(addr) - from,
             &[],
-            true,
-            false,
+            process::RW,
         )
         .is_err()
     {
@@ -743,36 +828,104 @@ fn brk(addr: usize) -> usize {
     addr
 }
 
-fn mmap(len: usize, prot: usize, flags: usize) -> Result {
-    const PROT_WRITE: usize = 2;
-    const PROT_EXEC: usize = 4;
+fn prot(bits: usize) -> Prot {
+    Prot {
+        read: bits & 1 != 0,
+        write: bits & 2 != 0,
+        exec: bits & 4 != 0,
+    }
+}
+
+/// Checks `[addr, addr + len)` is page-aligned user space; returns `len` rounded up to pages.
+fn user_range(addr: usize, len: usize) -> Result {
+    let len = len.checked_next_multiple_of(PAGE).ok_or(ENOMEM)?;
+    if !addr.is_multiple_of(PAGE) || len == 0 {
+        return Err(EINVAL);
+    }
+    addr.checked_add(len)
+        .filter(|&e| e <= arch::USER_END)
+        .ok_or(ENOMEM)?;
+    Ok(len)
+}
+
+fn used(root: u64, addr: usize, len: usize) -> Option<usize> {
+    (addr..addr + len)
+        .step_by(PAGE)
+        .find(|&page| arch::mapped_page(root, page).is_some())
+}
+
+// shortcut: pages are allocated and file data copied up front, not on first touch, and file
+// mappings are private copies (MAP_SHARED writes reach no file; the initramfs is read-only).
+fn mmap(addr: usize, len: usize, prot_bits: usize, flags: usize, fd: usize, off: usize) -> Result {
     const MAP_FIXED: usize = 0x10;
     const MAP_ANONYMOUS: usize = 0x20;
-    if flags & MAP_ANONYMOUS == 0 {
-        return Err(ENODEV); // shortcut: no file mappings yet
+    const MAP_FIXED_NOREPLACE: usize = 0x100000;
+    let len = user_range(0, len)?;
+    if !off.is_multiple_of(PAGE) {
+        return Err(EINVAL);
     }
-    if flags & MAP_FIXED != 0 || len == 0 {
-        return Err(EINVAL); // shortcut: MAP_FIXED unsupported
-    }
-    let len = page_up(len);
     let p = current()?;
+    let data: &'static [u8] = if flags & MAP_ANONYMOUS != 0 {
+        &[]
+    } else {
+        let file = p.lock().file(fd)?;
+        match file.inode().map(|n| &n.kind) {
+            Some(&Kind::File(data)) => data.get(off..).unwrap_or(&[]),
+            Some(Kind::Dir(_)) | None => return Err(EACCES),
+            Some(_) => return Err(ENODEV),
+        }
+    };
     let mut p = p.lock();
-    let addr = p.mmap_next;
-    if addr.checked_add(len).is_none_or(|end| end > MMAP_END) {
+    let root = arch::current_root();
+    let addr = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+        user_range(addr, len)?;
+        if flags & MAP_FIXED_NOREPLACE != 0 && used(root, addr, len).is_some() {
+            return Err(EEXIST);
+        }
+        process::unmap(root, addr, len);
+        addr
+    } else if addr >= PAGE && user_range(addr, len).is_ok() && used(root, addr, len).is_none() {
+        addr // the hint is free
+    } else {
+        // First gap from the mmap cursor up.
+        let mut at = p.mmap_next;
+        loop {
+            at.checked_add(len)
+                .filter(|&e| e <= MMAP_END)
+                .ok_or(ENOMEM)?;
+            match used(root, at, len) {
+                Some(page) => at = page + PAGE,
+                None => break,
+            }
+        }
+        p.mmap_next = at + len;
+        at
+    };
+    let data = &data[..data.len().min(len)];
+    process::map(root, addr, len, data, prot(prot_bits)).map_err(|_| ENOMEM)?;
+    Ok(addr)
+}
+
+fn munmap(addr: usize, len: usize) -> Result {
+    let len = user_range(addr, len)?;
+    process::unmap(arch::current_root(), addr, len);
+    Ok(0)
+}
+
+fn mprotect(addr: usize, len: usize, prot_bits: usize) -> Result {
+    let len = user_range(addr, len)?;
+    let root = arch::current_root();
+    let pages = (addr..addr + len).step_by(PAGE);
+    if pages
+        .clone()
+        .any(|page| arch::mapped_page(root, page).is_none())
+    {
         return Err(ENOMEM);
     }
-    // shortcut: pages are allocated up front, not on first touch.
-    process::map(
-        arch::current_root(),
-        addr,
-        len,
-        &[],
-        prot & PROT_WRITE != 0,
-        prot & PROT_EXEC != 0,
-    )
-    .map_err(|_| ENOMEM)?;
-    p.mmap_next = addr + len;
-    Ok(addr)
+    for page in pages {
+        arch::protect_user(root, page, prot(prot_bits));
+    }
+    Ok(0)
 }
 
 #[cfg(target_arch = "x86_64")]

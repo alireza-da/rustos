@@ -14,5 +14,8 @@ for i in 1 2 3; do
     sh -c "exit $i" || status=$?
     test $status = $i
 done
-ls /
+# Unmodified dynamically linked Ubuntu programs: ld.so, libc, libselinux, libpcre2.
+test "$(/usr/bin/cat /init | head -n 1)" = "#!/bin/sh"
+test "$(/usr/bin/ls /bin | wc -l)" = "$(ls /bin | wc -l)"
+/usr/bin/ls /
 echo "init: all checks passed"
