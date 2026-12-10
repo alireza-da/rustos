@@ -107,7 +107,7 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::READLINK => readlinkat(cwd, a[0], a[1], a[2]),
         nr::READLINKAT => readlinkat(a[0], a[1], a[2], a[3]),
         nr::POLL => poll(a[0], a[1]),
-        nr::IOCTL => Err(ENOTTY), // shortcut: no terminals yet, so programs see no tty
+        nr::IOCTL => ioctl(a[0], a[1], a[2]),
         nr::BRK => Ok(brk(a[0])),
         nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
         nr::MUNMAP => munmap(a[0], a[1]),
@@ -415,6 +415,19 @@ fn openat(dirfd: usize, path: usize, flags: usize) -> Result {
         },
         0,
     )
+}
+
+fn ioctl(fd: usize, cmd: usize, arg: usize) -> Result {
+    let file = current()?.lock().file(fd)?;
+    match file.inode().map(|n| &n.kind) {
+        Some(Kind::Device(crate::fs::Device::Console)) => crate::tty::ioctl(
+            cmd,
+            arg,
+            |len| Ok(user_bytes(arg, len)?.to_vec()),
+            |data| copy_out(arg, data),
+        ),
+        _ => Err(ENOTTY),
+    }
 }
 
 fn close(fd: usize) -> Result {

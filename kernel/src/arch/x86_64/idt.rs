@@ -79,6 +79,7 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _code: u64) -
 
 extern "x86-interrupt" fn timer(frame: InterruptStackFrame) {
     apic::tick(); // EOI first: the scheduler may switch away before this handler returns
+    crate::tty::poll_input();
     crate::sched::tick();
     if from_user(&frame) {
         crate::signal::on_user_tick();

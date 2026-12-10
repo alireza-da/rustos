@@ -202,6 +202,13 @@ pub fn putc(byte: u8) {
     }
 }
 
+/// A byte typed on the serial console, if any.
+pub fn getc() -> Option<u8> {
+    let status = unsafe { inb(COM1 + 5) };
+    // Bit 0: data ready. All ones means there is no UART at all.
+    (status != 0xFF && status & 1 != 0).then(|| unsafe { inb(COM1) })
+}
+
 pub fn halt() -> ! {
     loop {
         unsafe { asm!("cli; hlt", options(nomem, nostack)) }

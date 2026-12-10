@@ -82,8 +82,8 @@ impl OpenFile {
                     Ok(n)
                 }
                 Kind::Dir(_) => Err(EISDIR),
-                // shortcut: console input is not wired up yet, so reads see end of file.
-                Kind::Device(_) | Kind::Symlink(_) => Ok(0),
+                Kind::Device(Device::Console) => crate::tty::read(buf, self.nonblocking()),
+                Kind::Device(Device::Null) | Kind::Symlink(_) => Ok(0),
             },
             // Blocks (by yielding) until data arrives or every writer is gone.
             // shortcut: busy-yield instead of a wait queue.
@@ -113,10 +113,7 @@ impl OpenFile {
     pub fn write(&self, data: &[u8]) -> Result<usize, usize> {
         match &self.target {
             Target::Inode(node) => match node.kind {
-                Kind::Device(Device::Console) => {
-                    crate::console_write(data);
-                    Ok(data.len())
-                }
+                Kind::Device(Device::Console) => Ok(crate::tty::write(data)),
                 Kind::Device(Device::Null) => Ok(data.len()),
                 // shortcut: the initramfs is read-only until there is a writable tmpfs.
                 _ => Err(EBADF),

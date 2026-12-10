@@ -14,6 +14,8 @@ use crate::sync::IrqMutex;
 use crate::syscall::errno::{EINTR, EINVAL, ERESTARTNOHAND, ERESTARTSYS};
 use crate::{process, sched, syscall};
 
+pub const SIGINT: usize = 2;
+pub const SIGQUIT: usize = 3;
 pub const SIGILL: usize = 4;
 pub const SIGFPE: usize = 8;
 pub const SIGKILL: usize = 9;
@@ -26,7 +28,7 @@ pub const SIGTSTP: usize = 20;
 const SIGTTIN: usize = 21;
 const SIGTTOU: usize = 22;
 const SIGURG: usize = 23;
-const SIGWINCH: usize = 28;
+pub const SIGWINCH: usize = 28;
 pub const NSIG: usize = 64;
 
 const SIG_DFL: usize = 0;
