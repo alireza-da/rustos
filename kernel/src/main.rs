@@ -19,6 +19,8 @@ macro_rules! println {
 
 mod arch;
 mod elf;
+mod file;
+mod fs;
 mod heap;
 mod mm;
 mod process;
@@ -44,7 +46,7 @@ static BOOTLOADER_INFO: BootloaderInfoRequest = BootloaderInfoRequest::new();
 #[unsafe(link_section = ".limine_requests")]
 static BOOT_PERF: BootloaderPerformanceRequest = BootloaderPerformanceRequest::new();
 
-/// The first user program (/init), loaded by Limine like an initramfs.
+/// The initramfs (a cpio archive), loaded by Limine.
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MODULES: ModulesRequest = ModulesRequest::new();
@@ -111,13 +113,14 @@ extern "C" fn kmain() -> ! {
         #[cfg(debug_assertions)]
         selftest::run();
         println!("kernel: init done in {} us", arch::now_us() - t0);
-        // Like Linux, this thread becomes PID 1, and failing to start it is fatal.
-        let init = MODULES
+        let initramfs = MODULES
             .response()
             .and_then(|r| r.modules().first().copied());
-        let init = init.expect("no init program (Limine module)");
-        let err = process::exec(init.data(), "/init", &["/init"], &["HOME=/", "TERM=linux"]);
-        panic!("cannot run /init: {err}");
+        fs::unpack_initramfs(initramfs.expect("no initramfs (Limine module)").data());
+        fs::create_devices();
+        // Like Linux, this thread becomes PID 1, and failing to start it is fatal.
+        let errno = process::start_init("/init", &["HOME=/", "TERM=linux"]);
+        panic!("cannot run /init: errno {errno}");
     });
     loop {
         sched::yield_now();

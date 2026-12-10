@@ -121,3 +121,75 @@ pub fn switch_root(root: u64) {
         unsafe { Cr3::write(frame, Cr3Flags::empty()) };
     }
 }
+
+fn table_at(phys: u64) -> &'static mut PageTable {
+    unsafe { &mut *(mm::phys_to_virt(phys) as *mut PageTable) }
+}
+
+/// Entries of a level-`level` table that belong to user space (level 4: the lower half).
+fn user_entries(level: u8) -> core::ops::Range<usize> {
+    if level == 4 { 0..256 } else { 0..512 }
+}
+
+/// Duplicate of `root`: same kernel half, a private copy of every user page.
+// shortcut: copies every page at fork; switch to copy-on-write once page faults can resolve it.
+pub fn fork_address_space(root: u64) -> Option<u64> {
+    let new = new_address_space()?;
+    if copy_table(root, new, 4).is_none() {
+        free_address_space(new);
+        return None;
+    }
+    Some(new)
+}
+
+fn copy_table(src: u64, dst: u64, level: u8) -> Option<()> {
+    for i in user_entries(level) {
+        let entry = &table_at(src)[i];
+        if !entry.flags().contains(F::PRESENT) {
+            continue;
+        }
+        let from = entry.addr().as_u64();
+        let frame = mm::alloc_frame()?;
+        let (old, new) = (
+            mm::phys_to_virt(from) as *const u8,
+            mm::phys_to_virt(frame) as *mut u8,
+        );
+        if level == 1 {
+            unsafe { core::ptr::copy_nonoverlapping(old, new, mm::PAGE_SIZE as usize) };
+        } else {
+            unsafe { core::ptr::write_bytes(new, 0, mm::PAGE_SIZE as usize) };
+        }
+        // Linked before recursing, so a failed copy is freed with the rest of `dst`.
+        table_at(dst)[i].set_addr(PhysAddr::new(frame), entry.flags());
+        if level > 1 {
+            copy_table(from, frame, level - 1)?;
+        }
+    }
+    Some(())
+}
+
+/// Frees `root`, its user page tables and every user page in it (none are shared).
+pub fn free_address_space(root: u64) {
+    if root == 0 {
+        return;
+    }
+    if current_root() == root {
+        switch_root(*KERNEL_ROOT);
+    }
+    free_table(root, 4);
+}
+
+fn free_table(table: u64, level: u8) {
+    for i in user_entries(level) {
+        let entry = &table_at(table)[i];
+        if entry.flags().contains(F::PRESENT) {
+            let addr = entry.addr().as_u64();
+            if level > 1 {
+                free_table(addr, level - 1);
+            } else {
+                unsafe { mm::free_frame(addr) };
+            }
+        }
+    }
+    unsafe { mm::free_frame(table) };
+}

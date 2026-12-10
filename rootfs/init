@@ -1,0 +1,18 @@
+#!/bin/sh
+# First user program: unmodified busybox sh checking what Linux programs rely on.
+# Any failing command ends it with a nonzero status (set -e), which fails the boot test.
+set -e
+echo "init: busybox sh running as pid $$"
+/bin/hello one two
+test "$(echo hello | tr a-z A-Z)" = HELLO
+echo "init: $(ls /bin | wc -l) programs in /bin"
+test "$(uname -s)" = Linux
+cd /bin
+test "$(pwd)" = /bin
+for i in 1 2 3; do
+    status=0
+    sh -c "exit $i" || status=$?
+    test $status = $i
+done
+ls /
+echo "init: all checks passed"

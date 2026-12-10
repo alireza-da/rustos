@@ -32,6 +32,8 @@ struct Thread {
     /// User thread-local storage base (FS on x86_64).
     tls: u64,
     process: Option<Arc<Mutex<Process>>>,
+    /// User FPU/SSE registers while switched out.
+    fpu: Box<arch::FpuState>,
     /// `None` for the idle thread, which runs on the bootloader's stack.
     _stack: Option<Box<[MaybeUninit<u8>]>>,
 }
@@ -66,25 +68,47 @@ pub fn init() {
         root: 0,
         tls: 0,
         process: None,
+        fpu: Box::default(),
         _stack: None,
     }));
 }
 
+pub fn alloc_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Kernel thread running `f`.
 pub fn spawn(f: impl FnOnce() + Send + 'static) {
+    let arg = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce() + Send>));
+    let mut t = new_thread(alloc_id(), Box::default());
+    t.rsp = arch::init_thread_stack(t.kstack_top, arg as usize);
+    SCHED.lock().ready.push_back(t);
+}
+
+/// User thread `id` of `process` in address space `root`, starting in user mode with `regs`
+/// and the caller's FPU state (fork).
+pub fn spawn_user(id: u64, regs: &arch::UserRegs, root: u64, tls: u64, process: Process) {
+    let mut fpu = Box::<arch::FpuState>::default();
+    arch::save_fpu(&mut fpu);
+    let mut t = new_thread(id, fpu);
+    t.rsp = arch::init_user_thread_stack(t.kstack_top, regs);
+    (t.root, t.tls, t.process) = (root, tls, Some(Arc::new(Mutex::new(process))));
+    SCHED.lock().ready.push_back(t);
+}
+
+fn new_thread(id: u64, fpu: Box<arch::FpuState>) -> Box<Thread> {
     let mut stack = Box::new_uninit_slice(STACK_SIZE);
     let top = (stack.as_mut_ptr() as usize + STACK_SIZE) & !15;
-    let arg = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce() + Send>));
-    let rsp = arch::init_thread_stack(top, arg as usize);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    SCHED.lock().ready.push_back(Box::new(Thread {
+    Box::new(Thread {
         id,
-        rsp,
+        rsp: 0,
         kstack_top: top,
         root: 0,
         tls: 0,
         process: None,
+        fpu,
         _stack: Some(stack),
-    }));
+    })
 }
 
 pub fn current_id() -> u64 {
@@ -95,13 +119,25 @@ pub fn current_process() -> Option<Arc<Mutex<Process>>> {
     SCHED.lock().current.as_ref()?.process.clone()
 }
 
-/// Makes the current kernel thread a user process running in address space `root`.
-pub fn become_user(root: u64, process: Process) {
+/// Makes the current kernel thread a process (with no address space until it execs).
+pub fn become_user(process: Process) {
     let mut s = SCHED.lock();
     let t = s.current.as_mut().expect("scheduler not initialized");
-    t.root = root;
     t.process = Some(Arc::new(Mutex::new(process)));
+}
+
+/// Switches the current thread to address space `root` (0: none) and returns the old one,
+/// which the caller frees.
+pub fn replace_root(root: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let t = s.current.as_mut().expect("scheduler not initialized");
+    let old = core::mem::replace(&mut t.root, root);
     arch::activate(t.kstack_top, t.root, t.tls);
+    old
+}
+
+pub fn tls() -> u64 {
+    SCHED.lock().current.as_ref().map_or(0, |t| t.tls)
 }
 
 pub fn set_tls(tls: u64) {
@@ -160,7 +196,9 @@ fn reschedule(exiting: bool) {
         }
     };
     let (new_rsp, kstack_top, root, tls) = (next.rsp, next.kstack_top, next.root, next.tls);
-    let old = s.current.replace(next).expect("scheduler not initialized");
+    let mut old = s.current.replace(next).expect("scheduler not initialized");
+    arch::save_fpu(&mut old.fpu);
+    arch::restore_fpu(&s.current.as_ref().unwrap().fpu);
     // Park the old thread first, then point at its final home so the saved rsp lands there.
     let old_rsp: *mut usize = if exiting {
         s.dead.push(old);

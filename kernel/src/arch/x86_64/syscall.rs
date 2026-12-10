@@ -10,8 +10,15 @@ use super::gdt;
 
 /// Linux x86_64 syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl).
 pub mod nr {
+    pub const READ: usize = 0;
     pub const WRITE: usize = 1;
+    pub const OPEN: usize = 2;
+    pub const CLOSE: usize = 3;
+    pub const STAT: usize = 4;
+    pub const FSTAT: usize = 5;
+    pub const LSTAT: usize = 6;
     pub const POLL: usize = 7;
+    pub const LSEEK: usize = 8;
     pub const MMAP: usize = 9;
     pub const MPROTECT: usize = 10;
     pub const MUNMAP: usize = 11;
@@ -19,14 +26,58 @@ pub mod nr {
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
     pub const IOCTL: usize = 16;
+    pub const READV: usize = 19;
     pub const WRITEV: usize = 20;
+    pub const ACCESS: usize = 21;
+    pub const PIPE: usize = 22;
+    pub const DUP: usize = 32;
+    pub const DUP2: usize = 33;
     pub const GETPID: usize = 39;
+    pub const CLONE: usize = 56;
+    pub const FORK: usize = 57;
+    pub const VFORK: usize = 58;
+    pub const EXECVE: usize = 59;
     pub const EXIT: usize = 60;
+    pub const WAIT4: usize = 61;
+    pub const KILL: usize = 62;
+    pub const UNAME: usize = 63;
+    pub const FCNTL: usize = 72;
+    pub const GETCWD: usize = 79;
+    pub const CHDIR: usize = 80;
+    pub const READLINK: usize = 89;
+    pub const UMASK: usize = 95;
+    pub const GETRLIMIT: usize = 97;
+    pub const GETUID: usize = 102;
+    pub const GETGID: usize = 104;
+    pub const GETEUID: usize = 107;
+    pub const GETEGID: usize = 108;
+    pub const SETPGID: usize = 109;
+    pub const GETPPID: usize = 110;
+    pub const GETPGRP: usize = 111;
+    pub const SETSID: usize = 112;
+    pub const GETPGID: usize = 121;
+    pub const GETSID: usize = 124;
     pub const SIGALTSTACK: usize = 131;
+    pub const PRCTL: usize = 157;
     pub const ARCH_PRCTL: usize = 158;
     pub const GETTID: usize = 186;
+    pub const TIME: usize = 201;
+    pub const GETDENTS64: usize = 217;
     pub const SET_TID_ADDRESS: usize = 218;
+    pub const CLOCK_GETTIME: usize = 228;
     pub const EXIT_GROUP: usize = 231;
+    pub const TGKILL: usize = 234;
+    pub const OPENAT: usize = 257;
+    pub const NEWFSTATAT: usize = 262;
+    pub const READLINKAT: usize = 267;
+    pub const FACCESSAT: usize = 269;
+    pub const SET_ROBUST_LIST: usize = 273;
+    pub const DUP3: usize = 292;
+    pub const PIPE2: usize = 293;
+    pub const PRLIMIT64: usize = 302;
+    pub const GETRANDOM: usize = 318;
+    pub const RSEQ: usize = 334;
+    pub const FACCESSAT2: usize = 439;
 }
 
 // Scratch used before the entry code reaches the kernel stack (interrupts are masked then).
@@ -36,8 +87,9 @@ static mut USER_RSP: usize = 0;
 
 /// User registers saved by `entry`, in push order reversed.
 #[repr(C)]
+#[derive(Clone)]
 #[allow(dead_code)] // most fields are only touched by the entry asm
-struct Frame {
+pub struct UserRegs {
     r15: usize,
     r14: usize,
     r13: usize,
@@ -83,22 +135,38 @@ unsafe extern "C" fn entry() {
         "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
         "mov rdi, rsp",
         "call {handler}",
-        "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx",
-        "pop r9", "pop r8", "pop r10", "pop rdx", "pop rsi", "pop rdi", "pop rax",
-        "pop r11",
-        "pop rcx",
-        "pop rsp",
-        "sysretq",
+        "jmp {restore}",
         user_rsp = sym USER_RSP,
         kernel_rsp = sym KERNEL_RSP,
         handler = sym handler,
+        restore = sym restore,
     )
 }
 
-extern "C" fn handler(f: &mut Frame) {
+/// Pops a `UserRegs` at rsp and returns to user mode. Interrupts must be off.
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn restore() -> ! {
+    naked_asm!(
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx", "pop r9", "pop r8",
+        "pop r10", "pop rdx", "pop rsi", "pop rdi", "pop rax", "pop r11", "pop rcx", "pop rsp",
+        "sysretq",
+    )
+}
+
+impl UserRegs {
+    pub fn set_return(&mut self, value: usize) {
+        self.rax = value;
+    }
+
+    pub fn set_stack(&mut self, sp: usize) {
+        self.rsp = sp;
+    }
+}
+
+extern "C" fn handler(f: &mut UserRegs) {
     x86_64::instructions::interrupts::enable(); // syscalls are preemptible
     let args = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
-    f.rax = crate::syscall::dispatch(f.rax, args) as usize;
+    f.rax = crate::syscall::dispatch(f.rax, args, f) as usize;
     // SYSRET to a non-canonical rip faults in ring 0 on the user's stack (CVE-2012-0217).
     if f.rip >= super::USER_END {
         crate::syscall::kill(format_args!("bad return address {:#x}", f.rip));
@@ -118,7 +186,6 @@ pub unsafe extern "C" fn enter_user(entry: usize, sp: usize) -> ! {
         "push 0x202", // rflags: interrupts on
         "push {ucode}",
         "push rdi",
-        "fninit",
         "xor eax, eax", "xor ebx, ebx", "xor ecx, ecx", "xor edx, edx",
         "xor esi, esi", "xor edi, edi", "xor ebp, ebp",
         "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",

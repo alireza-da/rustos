@@ -13,7 +13,9 @@ const USER_TARGET: &str = "x86_64-unknown-linux-musl";
 const LIMINE_TAG: &str = "v11.4.1-binary";
 const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 const OVMF: &str = "/usr/share/ovmf/OVMF.fd";
-/// Printed by the kernel when /init (the hello program) exits cleanly.
+/// Static busybox from the host (Debian/Ubuntu package busybox-static), unmodified.
+const BUSYBOX: &str = "/usr/bin/busybox";
+/// Printed by the kernel when /init (rootfs/init, run by busybox sh) exits cleanly.
 const BOOT_OK: &str = "user: pid 1 exited with status 0";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -102,9 +104,10 @@ fn build(release: bool) -> Result<PathBuf> {
     fs::create_dir_all(&boot)?;
     fs::create_dir_all(&efi)?;
     fs::copy(&kernel, iso_root.join("boot/kernel"))?;
-    fs::copy(
-        target.join(USER_TARGET).join("release/hello"),
-        iso_root.join("boot/init"),
+    let hello = fs::read(target.join(USER_TARGET).join("release/hello"))?;
+    fs::write(
+        iso_root.join("boot/initramfs.cpio"),
+        initramfs(root, hello)?,
     )?;
     fs::copy(root.join("xtask/limine.conf"), boot.join("limine.conf"))?;
     for f in [
@@ -143,6 +146,72 @@ fn build(release: bool) -> Result<PathBuf> {
         .arg("--quiet")
         .arg(&iso))?;
     Ok(iso)
+}
+
+/// Root filesystem as a cpio "newc" archive, the format Linux initramfs uses:
+/// /init, busybox with a symlink per applet in /bin, and the hello test program.
+fn initramfs(root: &Path, hello: Vec<u8>) -> Result<Vec<u8>> {
+    let busybox = fs::read(BUSYBOX)
+        .map_err(|e| format!("{BUSYBOX}: {e} (install the busybox-static package)"))?;
+    let list = Command::new(BUSYBOX).arg("--list").output()?;
+    let mut cpio = Cpio::default();
+    cpio.add("bin", 0o040755, b"");
+    cpio.add("dev", 0o040755, b"");
+    cpio.add("init", 0o100755, &fs::read(root.join("rootfs/init"))?);
+    cpio.add("bin/busybox", 0o100755, &busybox);
+    cpio.add("bin/hello", 0o100755, &hello);
+    for applet in String::from_utf8(list.stdout)?.lines() {
+        if applet != "busybox" {
+            cpio.add(&format!("bin/{applet}"), 0o120777, b"busybox");
+        }
+    }
+    Ok(cpio.finish())
+}
+
+/// cpio "newc" writer: entries and the inode number of the last one.
+#[derive(Default)]
+struct Cpio(Vec<u8>, u32);
+
+impl Cpio {
+    fn add(&mut self, name: &str, mode: u32, data: &[u8]) {
+        self.1 += 1;
+        // ino, mode, uid, gid, nlink, mtime, filesize, dev major/minor, rdev major/minor,
+        // name size (with NUL), checksum.
+        let size = data.len() as u32;
+        let fields = [
+            self.1,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            size,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32 + 1,
+            0,
+        ];
+        self.0.extend_from_slice(b"070701");
+        for f in fields {
+            self.0.extend_from_slice(format!("{f:08x}").as_bytes());
+        }
+        self.0.extend_from_slice(name.as_bytes());
+        self.0.push(0);
+        self.pad();
+        self.0.extend_from_slice(data);
+        self.pad();
+    }
+
+    fn pad(&mut self) {
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.add("TRAILER!!!", 0, b"");
+        self.0
+    }
 }
 
 fn qemu(iso: &Path, uefi: bool) -> Command {
