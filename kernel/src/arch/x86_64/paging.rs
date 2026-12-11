@@ -1,3 +1,6 @@
+use core::sync::atomic::Ordering::SeqCst;
+use core::sync::atomic::{AtomicU64, AtomicUsize, fence};
+
 use spin::LazyLock;
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::mapper::TranslateResult;
@@ -7,6 +10,7 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+use super::{apic, cpu, irq_restore, irq_save};
 use crate::mm;
 use crate::sync::IrqMutex;
 
@@ -159,11 +163,59 @@ pub fn current_root() -> u64 {
     Cr3::read().0.start_address().as_u64()
 }
 
+/// Root each CPU has loaded, so a page table change interrupts only the CPUs using it.
+static LOADED: [AtomicU64; cpu::MAX] = [const { AtomicU64::new(0) }; cpu::MAX];
+/// Serializes TLB shootdowns; `PENDING` counts CPUs yet to answer the current one.
+// shortcut: one shootdown at a time system-wide; per-CPU request queues when CPUs grow.
+static SHOOTDOWN: spin::Mutex<()> = spin::Mutex::new(());
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
 pub fn switch_root(root: u64) {
+    let on = irq_save(); // no migration between recording the root and loading it
     if current_root() != root {
+        // Recorded first (a full barrier), so a shootdown that misses this CPU happened
+        // before the load, whose page walks then see the change.
+        LOADED[cpu::index()].store(root, SeqCst);
         let frame = PhysFrame::containing_address(PhysAddr::new(root));
         unsafe { Cr3::write(frame, Cr3Flags::empty()) };
     }
+    irq_restore(on);
+}
+
+fn flush_local() {
+    let (frame, flags) = Cr3::read();
+    unsafe { Cr3::write(frame, flags) };
+}
+
+/// After a mapping in `root` was removed or narrowed: makes sure no CPU keeps using the
+/// old one, so its frame may be freed. Interrupts must be on: waiting CPUs still answer
+/// each other's requests.
+pub fn flush_tlb(root: u64) {
+    if cpu::count() == 1 {
+        return; // the page table edit already flushed this CPU
+    }
+    let _one = SHOOTDOWN.lock();
+    let on = irq_save(); // stay on one CPU while picking the others
+    assert!(on, "TLB shootdown with interrupts off");
+    let me = cpu::index();
+    if current_root() == root {
+        flush_local(); // this thread may have moved here from the CPU that did the edit
+    }
+    fence(SeqCst); // the edit is visible before `LOADED` is read (see `switch_root`)
+    for i in (0..cpu::count()).filter(|&i| i != me && LOADED[i].load(SeqCst) == root) {
+        PENDING.fetch_add(1, SeqCst); // counted as sent: `LOADED` keeps changing meanwhile
+        apic::send(cpu::lapic_id(i), apic::FLUSH_VECTOR);
+    }
+    irq_restore(on);
+    while PENDING.load(SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Another CPU's `flush_tlb`, on this one.
+pub(super) fn answer_flush() {
+    flush_local();
+    PENDING.fetch_sub(1, SeqCst);
 }
 
 fn table_at(phys: u64) -> &'static mut PageTable {

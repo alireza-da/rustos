@@ -5,13 +5,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use limine::request::DateAtBootRequest;
 
 use crate::arch::{self, Prot, UserRegs, nr};
 use crate::file::{Fd, O_NONBLOCK, OpenFile, Target};
 use crate::fs::{self, Kind, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
-use crate::process::{self, MAX_FDS, MMAP_BASE, MMAP_END, PAGE, Process, page_up};
+use crate::process::{self, MAX_FDS, MMAP_BASE, MMAP_END, PAGE, Process, Task, page_up};
 use crate::sync::ProcessMutex;
 use crate::{mm, sched, signal};
 
@@ -48,6 +49,7 @@ pub mod errno {
     pub const ENOSYS: usize = 38;
     pub const ENOTEMPTY: usize = 39;
     pub const ELOOP: usize = 40;
+    pub const ETIMEDOUT: usize = 110;
     /// Kernel-internal (never seen by programs): restart the call after a signal unless its
     /// handler lacks SA_RESTART, in which case the call fails with EINTR.
     pub const ERESTARTSYS: usize = 512;
@@ -153,6 +155,7 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
         nr::MUNMAP => munmap(a[0], a[1]),
         nr::MPROTECT => mprotect(a[0], a[1], a[2]),
+        nr::MADVISE => madvise(a[0], a[1], a[2]),
         nr::RT_SIGACTION => sigaction(a[0], a[1], a[2], a[3]),
         nr::RT_SIGPROCMASK => sigprocmask(a[0], a[1], a[2], a[3]),
         nr::RT_SIGRETURN => Ok(signal::sigreturn(regs)),
@@ -162,20 +165,25 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         // shortcut: no alternate signal stacks; SA_ONSTACK handlers run on the normal stack.
         nr::SIGALTSTACK => sigaltstack(a[1]),
         nr::KILL => process::kill(caller(), a[0] as i32 as isize, a[1]).map(|_| 0),
-        nr::TKILL => thread_kill(a[0], a[1]),
-        nr::TGKILL => thread_kill(a[1], a[2]),
+        nr::TKILL => thread_kill(None, a[0], a[1]),
+        nr::TGKILL => thread_kill(Some(a[0]), a[1], a[2]),
         nr::CLONE => fork(regs, a[0], a[1], a[2], a[3], a[4]),
+        nr::CLONE3 => clone3(regs, a[0], a[1]),
+        nr::FUTEX => crate::futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         nr::FORK | nr::VFORK => fork(regs, 0, 0, 0, 0, 0),
         nr::EXECVE => execve(a[0], a[1], a[2]),
         nr::WAIT4 => wait4(a[0] as i32 as isize, a[1], a[2], a[3]),
-        nr::EXIT | nr::EXIT_GROUP => exit(a[0] as i32 & 0xff),
-        nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => Ok(pid()),
+        nr::EXIT => exit(a[0] as i32 & 0xff, false),
+        nr::EXIT_GROUP => exit(a[0] as i32 & 0xff, true),
+        nr::GETPID => Ok(caller() as usize),
+        nr::GETTID => Ok(sched::current_id() as usize),
+        nr::SET_TID_ADDRESS => set_tid_address(a[0]),
         nr::GETPGRP => process::group(caller()).map(|g| g.0 as usize),
         nr::GETPGID => process::group(pid_or_caller(a[0])).map(|g| g.0 as usize),
         nr::GETSID => process::group(pid_or_caller(a[0])).map(|g| g.1 as usize),
         nr::SETPGID => process::setpgid(caller(), a[0] as u64, a[1] as u64).map(|_| 0),
         nr::SETSID => process::setsid(caller()).map(|s| s as usize),
-        nr::GETPPID => Ok(process::ppid(sched::current_id()) as usize),
+        nr::GETPPID => Ok(process::ppid(caller()) as usize),
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(0), // shortcut: everyone is root
         nr::UMASK => vfs::set_umask(a[0]),
         nr::UNAME => uname(a[0]),
@@ -210,8 +218,9 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
     }
 }
 
+/// The calling process's id.
 fn caller() -> u64 {
-    sched::current_id()
+    process::current_pid()
 }
 
 fn pid_or_caller(pid: usize) -> u64 {
@@ -222,12 +231,18 @@ fn pid_or_caller(pid: usize) -> u64 {
     }
 }
 
-/// tkill/tgkill: every process has one thread, whose id is the pid.
-fn thread_kill(tid: usize, sig: usize) -> Result {
-    if tid as i32 <= 0 {
+/// tkill/tgkill: `sig` to thread `tid` (of process `tgid`, for tgkill).
+fn thread_kill(tgid: Option<usize>, tid: usize, sig: usize) -> Result {
+    if tid as i32 <= 0 || tgid.is_some_and(|g| g as i32 <= 0) {
         return Err(EINVAL);
     }
-    process::kill(caller(), tid as i32 as isize, sig).map(|_| 0)
+    process::kill_thread(tgid.map(|g| g as u64), tid as u64, sig).map(|_| 0)
+}
+
+fn set_tid_address(addr: usize) -> Result {
+    let task = sched::current_task().ok_or(EINVAL)?;
+    task.clear_tid.store(addr, Ordering::SeqCst);
+    Ok(task.tid as usize)
 }
 
 fn read_sigset(ptr: usize, size: usize) -> core::result::Result<u64, usize> {
@@ -280,15 +295,16 @@ fn sigprocmask(how: usize, set: usize, old: usize, size: usize) -> Result {
     Ok(0)
 }
 
-fn exit(status: i32) -> ! {
-    if sched::current_id() == 1 {
+/// exit (this thread) and exit_group (every thread of the process).
+fn exit(status: i32, group: bool) -> ! {
+    let last = sched::current_task().is_some_and(|t| t.group.thread_count() == 1);
+    if caller() == 1 && (group || last) {
         println!("user: pid 1 exited with status {status}");
     }
-    process::exit(status << 8)
-}
-
-fn pid() -> usize {
-    sched::current_id() as usize
+    match group {
+        true => process::exit_group(status << 8),
+        false => process::exit_thread(status << 8),
+    }
 }
 
 fn current() -> core::result::Result<Arc<ProcessMutex<Process>>, usize> {
@@ -296,9 +312,8 @@ fn current() -> core::result::Result<Arc<ProcessMutex<Process>>, usize> {
 }
 
 /// Checks `[ptr, ptr + len)` is mapped user memory (writable if `write`), so a process can't make
-/// the kernel read or write kernel memory, or fault on an unmapped page.
-// shortcut: check-then-use is only safe while processes are single-threaded (nothing else can
-// unmap the memory meanwhile); switch to fault-tolerant copies before adding threads.
+/// the kernel read or write kernel memory. Another thread may still unmap it before the copy,
+/// which `arch::copy_user` survives.
 fn check_user(ptr: usize, len: usize, write: bool) -> core::result::Result<(), usize> {
     let end = ptr
         .checked_add(len)
@@ -315,31 +330,35 @@ fn check_user(ptr: usize, len: usize, write: bool) -> core::result::Result<(), u
     Ok(())
 }
 
-pub(crate) fn user_bytes<'a>(ptr: usize, len: usize) -> core::result::Result<&'a [u8], usize> {
+/// Copies `len` bytes of user memory at `ptr` into the kernel.
+pub(crate) fn user_bytes(ptr: usize, len: usize) -> Res<Vec<u8>> {
     if len == 0 {
-        return Ok(&[]);
+        return Ok(Vec::new());
     }
-    check_user(ptr, len, false)?;
-    Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
+    check_user(ptr, len, false)?; // before allocating: `len` comes from the program
+    let mut buf = vec![0u8; len];
+    match unsafe { arch::copy_user(buf.as_mut_ptr(), ptr as *const u8, len) } {
+        0 => Ok(buf),
+        _ => Err(EFAULT),
+    }
 }
 
-fn user_bytes_mut<'a>(ptr: usize, len: usize) -> core::result::Result<&'a mut [u8], usize> {
-    if len == 0 {
-        return Ok(&mut []);
-    }
-    check_user(ptr, len, true)?;
-    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
-}
-
+/// Copies `data` to user memory at `ptr`.
 pub(crate) fn copy_out(ptr: usize, data: &[u8]) -> Result {
-    user_bytes_mut(ptr, data.len())?.copy_from_slice(data);
-    Ok(0)
+    if data.is_empty() {
+        return Ok(0);
+    }
+    check_user(ptr, data.len(), true)?;
+    match unsafe { arch::copy_user(ptr as *mut u8, data.as_ptr(), data.len()) } {
+        0 => Ok(0),
+        _ => Err(EFAULT),
+    }
 }
 
 /// Zero-fills a user buffer unless `ptr` is NULL.
 fn zero_out(ptr: usize, len: usize) -> Result {
     if ptr != 0 {
-        user_bytes_mut(ptr, len)?.fill(0);
+        copy_out(ptr, &vec![0; len])?;
     }
     Ok(0)
 }
@@ -355,7 +374,7 @@ fn user_str(ptr: usize, max: usize) -> core::result::Result<String, usize> {
             out.extend_from_slice(&chunk[..n]);
             break;
         }
-        out.extend_from_slice(chunk);
+        out.extend_from_slice(&chunk);
         at += chunk.len();
         if out.len() >= max {
             return Err(ENAMETOOLONG);
@@ -394,19 +413,72 @@ fn with_file(fd: usize, f: impl FnOnce(&OpenFile) -> Result) -> Result {
     f(&file)
 }
 
+/// Largest piece of a read or write staged in kernel memory at once.
+const CHUNK: usize = 64 * 1024;
+
 fn read(fd: usize, buf: usize, len: usize) -> Result {
-    let buf = user_bytes_mut(buf, len)?;
-    with_file(fd, |f| f.read(buf))
+    with_file(fd, |f| read_to_user(f, buf, len, None))
 }
 
 fn write(fd: usize, buf: usize, len: usize) -> Result {
-    let buf = user_bytes(buf, len)?;
-    with_file(fd, |f| f.write(buf))
+    with_file(fd, |f| write_from_user(f, buf, len, None))
+}
+
+/// read and pread (at `offset`), through a kernel buffer a chunk at a time. Regular files go
+/// on until `len` or end of file; pipes and terminals return what the first chunk got.
+fn read_to_user(f: &OpenFile, buf: usize, len: usize, offset: Option<usize>) -> Result {
+    check_user(buf, len, true)?; // fail before consuming input
+    let mut chunk = vec![0u8; len.min(CHUNK)];
+    let mut done = 0;
+    loop {
+        let want = (len - done).min(CHUNK);
+        let r = match offset {
+            Some(at) => f.pread(&mut chunk[..want], at + done),
+            None => f.read(&mut chunk[..want]),
+        };
+        let n = match r {
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+            Ok(n) => n,
+        };
+        copy_out(buf + done, &chunk[..n])?;
+        done += n;
+        if n < want || done == len || !f.is_regular() {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// write and pwrite (at `offset`), a chunk at a time, until all is written or one falls short.
+fn write_from_user(f: &OpenFile, buf: usize, len: usize, offset: Option<usize>) -> Result {
+    let mut done = 0;
+    loop {
+        let want = (len - done).min(CHUNK);
+        let r = user_bytes(buf + done, want).and_then(|data| match offset {
+            Some(at) => f.pwrite(&data, at + done),
+            None => f.write(&data),
+        });
+        let n = match r {
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+            Ok(n) => n,
+        };
+        done += n;
+        if n < want || done == len {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 /// readv/writev: `op` on each iovec in turn, stopping at a short transfer.
 fn vector(fd: usize, iov: usize, count: usize, op: fn(usize, usize, usize) -> Result) -> Result {
-    let iov = user_bytes(iov, count.checked_mul(16).ok_or(EINVAL)?)?;
+    const IOV_MAX: usize = 1024;
+    if count > IOV_MAX {
+        return Err(EINVAL);
+    }
+    let iov = user_bytes(iov, count * 16)?;
     let mut total = 0;
     for v in iov.as_chunks::<16>().0 {
         let base = usize::from_le_bytes(v[..8].try_into().unwrap());
@@ -444,7 +516,7 @@ fn ioctl(fd: usize, cmd: usize, arg: usize) -> Result {
         Some(Kind::Device(crate::fs::Device::Console)) => crate::tty::ioctl(
             cmd,
             arg,
-            |len| Ok(user_bytes(arg, len)?.to_vec()),
+            |len| user_bytes(arg, len),
             |data| copy_out(arg, data),
         ),
         _ => Err(ENOTTY),
@@ -474,16 +546,14 @@ fn pread(fd: usize, buf: usize, len: usize, offset: usize) -> Result {
     if (offset as i64) < 0 {
         return Err(EINVAL);
     }
-    let buf = user_bytes_mut(buf, len)?;
-    with_file(fd, |f| f.pread(buf, offset))
+    with_file(fd, |f| read_to_user(f, buf, len, Some(offset)))
 }
 
 fn pwrite(fd: usize, buf: usize, len: usize, offset: usize) -> Result {
     if (offset as i64) < 0 {
         return Err(EINVAL);
     }
-    let buf = user_bytes(buf, len)?;
-    with_file(fd, |f| f.pwrite(buf, offset))
+    with_file(fd, |f| write_from_user(f, buf, len, Some(offset)))
 }
 
 /// nanosleep and clock_nanosleep (TIMER_ABSTIME: `req` is a deadline on `clock`).
@@ -545,7 +615,7 @@ fn getdents64(fd: usize, buf: usize, len: usize) -> Result {
     ];
     // shortcut: offsets index a fresh listing, so changes between calls can skip entries.
     list.extend(node.list()?);
-    let out = user_bytes_mut(buf, len)?;
+    let mut out = vec![0u8; len.min(CHUNK)]; // a short buffer just returns fewer entries
     let mut off = file.offset.lock();
     let mut pos = 0;
     for (i, (name, ino, mode)) in list.iter().enumerate().skip(*off) {
@@ -573,11 +643,12 @@ fn getdents64(fd: usize, buf: usize, len: usize) -> Result {
         pos += reclen;
         *off = i + 1;
     }
+    copy_out(buf, &out[..pos])?;
     Ok(pos)
 }
 
 fn pipe(fds: usize, flags: usize) -> Result {
-    user_bytes_mut(fds, 8)?;
+    check_user(fds, 8, true)?;
     let (r, w) = OpenFile::pipe();
     for f in [&r, &w] {
         *f.flags.lock() |= flags as u32 & O_NONBLOCK;
@@ -695,32 +766,28 @@ fn readlinkat(dirfd: usize, path: usize, buf: usize, size: usize) -> Result {
 /// Reports every open fd as ready for what was asked.
 // shortcut: no waiting for events; add wait queues to pipes and the console.
 fn poll(fds: usize, count: usize) -> Result {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
     const POLLNVAL: i16 = 0x20;
-    check_user(
-        fds,
-        count.checked_mul(size_of::<PollFd>()).ok_or(EINVAL)?,
-        true,
-    )?;
+    if count > MAX_FDS {
+        return Err(EINVAL);
+    }
+    let mut pfds = user_bytes(fds, count * 8)?;
     let p = current()?;
     let p = p.lock();
     let mut ready = 0;
-    for i in 0..count {
-        let ptr = (fds as *mut PollFd).wrapping_add(i);
-        let mut pfd = unsafe { ptr.read_unaligned() };
-        pfd.revents = match usize::try_from(pfd.fd) {
-            Ok(fd) if p.file(fd).is_ok() => pfd.events,
+    // struct pollfd: fd (i32), events (i16), revents (i16).
+    for pfd in pfds.as_chunks_mut::<8>().0 {
+        let fd = i32::from_le_bytes(pfd[..4].try_into().unwrap());
+        let events = i16::from_le_bytes(pfd[4..6].try_into().unwrap());
+        let revents = match usize::try_from(fd) {
+            Ok(fd) if p.file(fd).is_ok() => events,
             Ok(_) => POLLNVAL,
             Err(_) => 0, // negative fds are skipped
         };
-        ready += usize::from(pfd.revents != 0);
-        unsafe { ptr.write_unaligned(pfd) };
+        ready += usize::from(revents != 0);
+        pfd[6..].copy_from_slice(&revents.to_le_bytes());
     }
+    drop(p);
+    copy_out(fds, &pfds)?;
     Ok(ready)
 }
 
@@ -734,40 +801,89 @@ fn sigaltstack(old: usize) -> Result {
     Ok(0)
 }
 
-/// fork, vfork and clone without CLONE_THREAD: a child process with a copy of the caller.
-// shortcut: CLONE_VM/CLONE_VFORK children get a copy too and the parent doesn't wait; fine
-// for vfork-then-exec, which is what programs use them for.
+/// fork, vfork and clone: a new thread in the caller's process (CLONE_THREAD), or else a
+/// child process with a copy of the caller.
+// shortcut: CLONE_VM/CLONE_VFORK children without CLONE_THREAD get a copy too and the parent
+// doesn't wait; fine for vfork-then-exec, which is what programs use them for. Threads
+// share files and the working directory even without CLONE_FILES/CLONE_FS.
 fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls: usize) -> Result {
+    const CLONE_VM: usize = 0x100;
+    const CLONE_SIGHAND: usize = 0x800;
+    const CLONE_PIDFD: usize = 0x1000;
     const CLONE_THREAD: usize = 0x10000;
     const CLONE_SETTLS: usize = 0x80000;
     const CLONE_PARENT_SETTID: usize = 0x100000;
+    const CLONE_CHILD_CLEARTID: usize = 0x200000;
     const CLONE_CHILD_SETTID: usize = 0x1000000;
-    if flags & CLONE_THREAD != 0 {
-        return Err(EINVAL); // shortcut: no multithreaded processes yet
+    let thread = flags & CLONE_THREAD != 0;
+    if (thread && flags & (CLONE_VM | CLONE_SIGHAND) != CLONE_VM | CLONE_SIGHAND)
+        || flags & CLONE_PIDFD != 0
+    {
+        return Err(EINVAL); // shortcut: no pidfds
     }
     let parent = current()?;
-    let root = arch::fork_address_space(arch::current_root()).ok_or(ENOMEM)?;
+    let me = sched::current_task().ok_or(EINVAL)?;
     let id = sched::alloc_id();
-    let child = Arc::new(ProcessMutex::new(parent.lock().fork(root)));
+    let (process, root, task) = if thread {
+        let task = Task::new(id, me.tgid, me.group.clone(), me.sig.blocked());
+        (parent, arch::current_root(), task)
+    } else {
+        // The lock keeps other threads from changing the memory while it is copied.
+        let child = {
+            let p = parent.lock();
+            let root = arch::fork_address_space(arch::current_root()).ok_or(ENOMEM)?;
+            p.fork(root)
+        };
+        let root = child.root;
+        let task = Task::new(id, id, child.signals.clone(), me.sig.blocked());
+        (Arc::new(ProcessMutex::new(child)), root, task)
+    };
     let mut regs = regs.clone();
     regs.set_return(0);
     if sp != 0 {
         regs.set_stack(sp);
     }
+    let tid = (id as u32).to_le_bytes();
     if flags & CLONE_CHILD_SETTID != 0 {
-        let _ = process::map(root, ctid, 4, &(id as u32).to_le_bytes(), process::RW);
+        // In the child's memory, which for a thread is ours.
+        let _ = match thread {
+            true => copy_out(ctid, &tid).map(drop),
+            false => process::map(root, ctid, 4, &tid, process::RW).map_err(|_| EFAULT),
+        };
+    }
+    if flags & CLONE_CHILD_CLEARTID != 0 {
+        task.clear_tid.store(ctid, Ordering::SeqCst);
     }
     if flags & CLONE_PARENT_SETTID != 0 {
-        let _ = copy_out(ptid, &(id as u32).to_le_bytes());
+        let _ = copy_out(ptid, &tid);
     }
     let tls = if flags & CLONE_SETTLS != 0 {
         tls as u64
     } else {
         sched::tls()
     };
-    process::register(id, sched::current_id(), &child);
-    sched::spawn_user(id, &regs, root, tls, child);
+    if !thread {
+        process::register(id, me.tgid, &process);
+    }
+    sched::spawn_user(&regs, root, tls, process, task);
     Ok(id as usize)
+}
+
+/// clone3: clone with its arguments in a `struct clone_args`.
+fn clone3(regs: &UserRegs, args: usize, size: usize) -> Result {
+    const CSIGNAL: usize = 0xff;
+    if size < 64 {
+        return Err(EINVAL);
+    }
+    // flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls.
+    let a = user_bytes(args, 64)?;
+    let w = |i: usize| usize::from_le_bytes(a[i * 8..i * 8 + 8].try_into().unwrap());
+    let (flags, stack, stack_size) = (w(0), w(5), w(6));
+    if flags & CSIGNAL != 0 {
+        return Err(EINVAL);
+    }
+    let sp = if stack != 0 { stack + stack_size } else { 0 };
+    fork(regs, flags | w(4) & CSIGNAL, sp, w(3), w(2), w(7))
 }
 
 fn execve(path: usize, argv: usize, envp: usize) -> Result {
@@ -779,7 +895,7 @@ fn execve(path: usize, argv: usize, envp: usize) -> Result {
 }
 
 fn wait4(pid: isize, status: usize, options: usize, rusage: usize) -> Result {
-    let (child, st) = process::wait(sched::current_id(), pid, options)?;
+    let (child, st) = process::wait(caller(), pid, options)?;
     if child != 0 {
         if status != 0 {
             copy_out(status, &st.to_le_bytes())?;
@@ -918,11 +1034,12 @@ fn clock_gettime(clock: usize, ts: usize) -> Result {
 }
 
 fn getrandom(buf: usize, len: usize) -> Result {
-    let out = user_bytes_mut(buf, len)?;
+    let mut out = vec![0u8; len.min(CHUNK)]; // larger requests get a short count, as on Linux
     for chunk in out.chunks_mut(8) {
         chunk.copy_from_slice(&arch::random_u64().to_le_bytes()[..chunk.len()]);
     }
-    Ok(len)
+    copy_out(buf, &out)?;
+    Ok(out.len())
 }
 
 /// Linux semantics: returns the new break, or the old one if the request can't be met.
@@ -1038,12 +1155,16 @@ fn mmap(addr: usize, len: usize, prot_bits: usize, flags: usize, fd: usize, off:
 
 fn munmap(addr: usize, len: usize) -> Result {
     let len = user_range(addr, len)?;
+    let p = current()?;
+    let _p = p.lock(); // page table edits are serialized per process
     process::unmap(arch::current_root(), addr, len);
     Ok(0)
 }
 
 fn mprotect(addr: usize, len: usize, prot_bits: usize) -> Result {
     let len = user_range(addr, len)?;
+    let p = current()?;
+    let _p = p.lock();
     let root = arch::current_root();
     let pages = (addr..addr + len).step_by(PAGE);
     if pages
@@ -1054,6 +1175,31 @@ fn mprotect(addr: usize, len: usize, prot_bits: usize) -> Result {
     }
     for page in pages {
         arch::protect_user(root, page, prot(prot_bits));
+    }
+    arch::flush_tlb(root);
+    Ok(0)
+}
+
+/// Only MADV_DONTNEED does anything: the range reads as zeros afterwards, as private
+/// anonymous memory does on Linux. Other advice is accepted and ignored.
+// shortcut: DONTNEED keeps the pages allocated, and zeroes file mappings too where Linux
+// rereads the file; revisit with demand paging.
+fn madvise(addr: usize, len: usize, advice: usize) -> Result {
+    const MADV_DONTNEED: usize = 4;
+    if len == 0 && addr.is_multiple_of(PAGE) {
+        return Ok(0);
+    }
+    let len = user_range(addr, len)?;
+    if advice == MADV_DONTNEED {
+        let p = current()?;
+        let _p = p.lock();
+        let root = arch::current_root();
+        for frame in (addr..addr + len)
+            .step_by(PAGE)
+            .filter_map(|page| arch::mapped_page(root, page))
+        {
+            unsafe { core::ptr::write_bytes(mm::phys_to_virt(frame) as *mut u8, 0, PAGE) };
+        }
     }
     Ok(0)
 }

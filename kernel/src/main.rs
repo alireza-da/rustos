@@ -21,6 +21,7 @@ mod arch;
 mod elf;
 mod file;
 mod fs;
+mod futex;
 mod heap;
 mod mm;
 mod process;

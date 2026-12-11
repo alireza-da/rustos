@@ -1,7 +1,7 @@
 use spin::LazyLock;
-use x86_64::PrivilegeLevel;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::{apic, gdt};
 use crate::signal::{SIGFPE, SIGILL, SIGSEGV};
@@ -25,6 +25,7 @@ static IDT: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
     }
     idt[apic::TIMER_VECTOR].set_handler_fn(timer);
     idt[apic::HALT_VECTOR].set_handler_fn(halt);
+    idt[apic::FLUSH_VECTOR].set_handler_fn(flush_tlb);
     idt[apic::SPURIOUS_VECTOR].set_handler_fn(ignore);
     idt
 });
@@ -86,9 +87,20 @@ extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u
     panic!("general protection fault (error {code:#x})\n{frame:#?}");
 }
 
-extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
-    enter(&frame);
+extern "x86-interrupt" fn page_fault(mut frame: InterruptStackFrame, code: PageFaultErrorCode) {
+    let user = enter(&frame);
     let addr = Cr2::read_raw();
+    if !user
+        && addr < super::USER_END as u64
+        && let Some(fixup) = super::user_copy_fixup(frame.instruction_pointer.as_u64())
+    {
+        unsafe {
+            frame
+                .as_mut()
+                .update(|f| f.instruction_pointer = VirtAddr::new(fixup))
+        };
+        return;
+    }
     kill_if_user(
         &frame,
         SIGSEGV,
@@ -116,6 +128,13 @@ extern "x86-interrupt" fn timer(frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn halt(_frame: InterruptStackFrame) {
     super::halt()
+}
+
+extern "x86-interrupt" fn flush_tlb(frame: InterruptStackFrame) {
+    let user = enter(&frame);
+    super::paging::answer_flush();
+    apic::eoi();
+    leave(user);
 }
 
 extern "x86-interrupt" fn ignore(_frame: InterruptStackFrame) {}

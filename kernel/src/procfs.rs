@@ -10,7 +10,7 @@ use core::fmt::Write;
 use crate::fs::{self, Inode, Kind, MOUNTS, S_IFDIR, S_IFLNK, S_IFREG};
 use crate::process::{self, Info};
 use crate::syscall::errno::ENOENT;
-use crate::{arch, mm, sched};
+use crate::{arch, mm};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Node {
@@ -156,7 +156,7 @@ impl Node {
 
     pub fn link(&self) -> Option<String> {
         match *self {
-            Node::SelfLink => Some(sched::current_id().to_string()),
+            Node::SelfLink => Some(process::current_pid().to_string()),
             Node::Entry(p, Entry::Exe) => Some(with_process(p, |p| p.exe.clone())?),
             Node::Entry(p, Entry::Cwd) => Some(with_process(p, |p| p.cwd.clone())?),
             Node::Entry(_, Entry::Root) => Some("/".into()),
@@ -298,9 +298,10 @@ fn stat(pid: u64, info: &Info) -> String {
     let vsize = vm_size(info);
     let rss = vsize / 4096;
     let start = info.start_us * HZ / 1_000_000;
+    let threads = info.signals.thread_count();
     // shortcut: CPU times and fault counts aren't tracked yet, so they read as zero.
     format!(
-        "{pid} ({}) {} {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {start} \
+        "{pid} ({}) {} {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 {start} \
          {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 \
          0 0 0\n",
         comm(info),
@@ -325,10 +326,11 @@ fn status(pid: u64, info: &Info) -> String {
     });
     let kb = vm_size(info) / 1024;
     let [pending, blocked, ignored, caught] = info.signals.sets();
+    let threads = info.signals.thread_count();
     format!(
         "Name:\t{}\nUmask:\t{umask:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\n\
          PPid:\t{}\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t{fds}\n\
-         VmSize:\t{kb:>8} kB\nVmRSS:\t{kb:>8} kB\nThreads:\t1\nSigPnd:\t{pending:016x}\n\
+         VmSize:\t{kb:>8} kB\nVmRSS:\t{kb:>8} kB\nThreads:\t{threads}\nSigPnd:\t{pending:016x}\n\
          ShdPnd:\t0000000000000000\nSigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\n\
          SigCgt:\t{caught:016x}\n",
         comm(info),

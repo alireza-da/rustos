@@ -7,7 +7,7 @@
 
 use alloc::boxed::Box;
 use core::arch::asm;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use limine::mp::MpInfo;
 use limine::request::MpRequest;
@@ -31,7 +31,6 @@ pub struct Cpu {
     user_rsp: usize,
     /// 0 for the boot CPU, then 1, 2, ... in Limine's order (gs:24).
     index: usize,
-    pub lapic_id: u32,
     pub tables: gdt::Tables,
 }
 
@@ -46,13 +45,17 @@ impl Cpu {
             kernel_rsp: 0,
             user_rsp: 0,
             index: 0,
-            lapic_id: 0,
             tables: gdt::Tables::new(),
         }
     }
 }
 
+/// Most CPUs used; any beyond are left off.
+pub const MAX: usize = 256;
+
 static mut BOOT_CPU: Cpu = Cpu::new();
+/// Local APIC id of each CPU by index, for interrupts aimed at one CPU.
+static LAPIC_IDS: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
 /// CPUs running the kernel so far.
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 static AP_MAIN: spin::Once<fn() -> !> = spin::Once::new();
@@ -79,11 +82,15 @@ pub fn count() -> usize {
     ONLINE.load(Ordering::Acquire)
 }
 
+pub fn lapic_id(index: usize) -> u32 {
+    LAPIC_IDS[index].load(Ordering::Relaxed)
+}
+
 /// Sets up the CPU this runs on: descriptor tables, GS, CPU features and `syscall`.
 fn init_cpu(cpu: &'static mut Cpu, index: usize, lapic_id: u32) {
     cpu.this = cpu;
     cpu.index = index;
-    cpu.lapic_id = lapic_id;
+    LAPIC_IDS[index].store(lapic_id, Ordering::Relaxed);
     let at = VirtAddr::from_ptr(cpu as *const Cpu);
     gdt::load(&mut cpu.tables);
     GsBase::write(at);
@@ -111,15 +118,16 @@ pub fn init_boot_cpu() {
 /// Starts every other CPU in `main` and waits until all are running.
 pub fn start_others(main: fn() -> !) {
     let Some(mp) = MP.response() else { return };
-    this().lapic_id = mp.bsp_lapic_id;
+    LAPIC_IDS[0].store(mp.bsp_lapic_id, Ordering::Relaxed);
     AP_MAIN.call_once(|| main);
     let others = mp.cpus().iter().filter(|c| c.lapic_id != mp.bsp_lapic_id);
+    let others = others.take(MAX - 1);
     for (i, info) in others.enumerate() {
         let cpu = Box::leak(unsafe { Box::<Cpu>::new_zeroed().assume_init() });
         cpu.index = i + 1;
         info.bootstrap(ap_entry, cpu as *mut Cpu as u64);
     }
-    let want = mp.cpus().len();
+    let want = mp.cpus().len().min(MAX);
     let start = super::now_us();
     while count() < want && super::now_us() - start < 1_000_000 {
         core::hint::spin_loop();

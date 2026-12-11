@@ -6,6 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync::ProcessMutex as Mutex;
 
@@ -13,7 +14,7 @@ use crate::arch::Prot;
 use crate::elf::{self, PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
 use crate::file::{Fd, OpenFile};
 use crate::fs::{self, S_IFMT, S_IFREG};
-use crate::signal::{self, SIGCHLD, SigState};
+use crate::signal::{self, SIGCHLD, SigState, ThreadSig};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{
     E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOEXEC, ENOMEM, EPERM, ERESTARTSYS, ESRCH,
@@ -52,6 +53,39 @@ const AT_CLKTCK: usize = 17;
 const AT_SECURE: usize = 23;
 const AT_RANDOM: usize = 25;
 const AT_EXECFN: usize = 31;
+
+/// A thread: what others may need to know about it.
+pub struct Task {
+    pub tid: u64,
+    /// Its process (thread group) id: the first thread's id.
+    pub tgid: u64,
+    /// The thread group's shared signal state and thread list.
+    pub group: Arc<SigState>,
+    pub sig: ThreadSig,
+    /// set_tid_address / CLONE_CHILD_CLEARTID: a user word zeroed and futex-woken when the
+    /// thread exits (how pthread_join waits).
+    pub clear_tid: AtomicUsize,
+}
+
+impl Task {
+    /// Thread `tid` of group `tgid`, added to `group`, with `blocked` signals masked.
+    pub fn new(tid: u64, tgid: u64, group: Arc<SigState>, blocked: u64) -> Arc<Task> {
+        let task = Arc::new(Task {
+            tid,
+            tgid,
+            group: group.clone(),
+            sig: ThreadSig::new(blocked),
+            clear_tid: AtomicUsize::new(0),
+        });
+        group.add_task(task.clone());
+        task
+    }
+}
+
+/// The calling thread's process id (its thread group's); a kernel thread's own id.
+pub fn current_pid() -> u64 {
+    sched::current_task().map_or_else(sched::current_id, |t| t.tgid)
+}
 
 /// Highest fd + 1, as RLIMIT_NOFILE reports.
 pub const MAX_FDS: usize = 1024;
@@ -275,6 +309,25 @@ pub fn kill(caller: u64, pid: isize, sig: usize) -> Result<(), usize> {
     if found { Ok(()) } else { Err(ESRCH) }
 }
 
+/// tkill/tgkill: sends `sig` (0: none, just check) to thread `tid`, of process `tgid` if
+/// given.
+pub fn kill_thread(tgid: Option<u64>, tid: u64, sig: usize) -> Result<(), usize> {
+    if sig > signal::NSIG {
+        return Err(EINVAL);
+    }
+    let groups: Vec<Arc<SigState>> = TABLE
+        .lock()
+        .iter()
+        .filter(|&(&id, _)| tgid.is_none_or(|g| g == id))
+        .map(|(_, e)| e.signals.clone())
+        .collect();
+    let task = groups.iter().find_map(|g| g.task(tid)).ok_or(ESRCH)?;
+    if sig != 0 {
+        signal::send_thread(&task, sig);
+    }
+    Ok(())
+}
+
 /// Sends `sig` to every live process in group `pgid` (the terminal's foreground group).
 pub fn kill_group(pgid: u64, sig: usize) {
     let table = TABLE.lock();
@@ -324,8 +377,10 @@ pub fn start_init(path: &str, env: &[&str]) -> usize {
         umask: 0o022,
         signals: SigState::new(),
     }));
-    register(sched::current_id(), 0, &process);
-    sched::become_user(process);
+    let pid = sched::current_id();
+    let task = Task::new(pid, pid, process.lock().signals.clone(), 0);
+    register(pid, 0, &process);
+    sched::become_user(process, task);
     let env = env.iter().map(|s| s.to_string()).collect();
     execve(path, vec![path.to_string()], env)
 }
@@ -396,15 +451,38 @@ pub fn wait(parent: u64, pid: isize, options: usize) -> Result<(u64, i32), usize
     }
 }
 
-/// Ends the current process with wait status `status`: closes its files, frees its memory,
-/// hands its children to init and leaves a zombie for the parent to reap (unless the parent
-/// ignores SIGCHLD), then sends the parent SIGCHLD.
-pub fn exit(status: i32) -> ! {
-    let pid = sched::current_id();
+/// Ends the whole process with wait status `status` (exit_group, fatal signals): every
+/// thread exits, this one now and the others on their way back to user mode.
+pub fn exit_group(status: i32) -> ! {
+    if let Some(t) = sched::current_task() {
+        t.group.exit_group(status);
+    }
+    exit_thread(status)
+}
+
+/// Ends the calling thread. Its clear_tid word is zeroed and woken, for pthread_join. The
+/// last thread to go ends the process with the group's exit status, or else `status`: it
+/// closes the files, frees the memory, hands the children to init and leaves a zombie for
+/// the parent to reap (unless the parent ignores SIGCHLD), then sends the parent SIGCHLD.
+pub fn exit_thread(status: i32) -> ! {
+    let task = sched::current_task().expect("exit from a kernel thread");
+    let tid_word = task.clear_tid.swap(0, Ordering::SeqCst);
+    if tid_word != 0 && crate::syscall::copy_out(tid_word, &0u32.to_le_bytes()).is_ok() {
+        crate::futex::wake(arch::current_root(), tid_word, 1, u32::MAX);
+    }
+    // Off the address space first: the last thread frees it.
+    let root = sched::replace_root(0);
+    if !task.group.remove_task(task.tid) {
+        drop(task);
+        sched::exit();
+    }
+    let status = task.group.exit_status().unwrap_or(status);
+    let pid = task.tgid;
+    drop(task);
     if let Some(p) = sched::current_process() {
         p.lock().fds.clear();
     }
-    arch::free_address_space(sched::replace_root(0));
+    arch::free_address_space(root);
     {
         let mut table = TABLE.lock();
         for e in table.values_mut().filter(|e| e.ppid == pid) {
@@ -470,11 +548,17 @@ pub fn map(
 }
 
 /// Unmaps `[start, start + len)` in `root` and frees its pages; unmapped holes are fine.
+/// The caller holds the process lock, which guards page table edits.
 pub fn unmap(root: u64, start: usize, len: usize) {
-    for page in (start..start.saturating_add(len)).step_by(PAGE) {
-        if let Some(frame) = arch::unmap_user(root, page) {
-            unsafe { mm::free_frame(frame) };
-        }
+    let frames: Vec<u64> = (start..start.saturating_add(len))
+        .step_by(PAGE)
+        .filter_map(|page| arch::unmap_user(root, page))
+        .collect();
+    if !frames.is_empty() {
+        arch::flush_tlb(root); // another thread's CPU may still reach the frames
+    }
+    for frame in frames {
+        unsafe { mm::free_frame(frame) };
     }
 }
 
@@ -495,6 +579,7 @@ fn prepare_exec(
     env: Vec<String>,
 ) -> Result<(usize, usize), usize> {
     let p = sched::current_process().ok_or(EINVAL)?;
+    let task = sched::current_task().ok_or(EINVAL)?;
     let cwd = p.lock().cwd.clone();
     let comm = path
         .rsplit('/')
@@ -518,7 +603,12 @@ fn prepare_exec(
             continue;
         }
         let img = load(&data, &path, &args, &env)?;
-        // Point of no return: the old program is gone from here on.
+        // Point of no return: the old program is gone from here on, with its other threads.
+        // shortcut: the calling thread keeps its id; Linux gives it the process id.
+        if !task.group.kill_other_threads(task.tid) {
+            arch::free_address_space(img.root);
+            exit_thread(0); // another thread is ending the process
+        }
         arch::free_address_space(sched::replace_root(img.root));
         sched::set_tls(0);
         let mut p = p.lock();
@@ -527,7 +617,7 @@ fn prepare_exec(
         p.comm = comm;
         p.root = img.root;
         p.args = args;
-        p.signals.exec();
+        p.signals.exec(&task);
         for fd in p.fds.iter_mut() {
             if fd.as_ref().is_some_and(|f| f.cloexec) {
                 *fd = None;

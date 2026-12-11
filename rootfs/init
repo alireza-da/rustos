@@ -8,6 +8,9 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /tmp
 /bin/hello one two
+# shortcut: one malloc arena, as each extra one reserves 64 MiB and mmap allocates every page
+# up front; drop the tunable with demand paging.
+GLIBC_TUNABLES=glibc.malloc.arena_max=1 /bin/hello-glibc
 test "$(echo hello | tr a-z A-Z)" = HELLO
 echo "init: $(ls /bin | wc -l) programs in /bin"
 test "$(uname -s)" = Linux
@@ -106,7 +109,7 @@ sleep 0.5
 cpus=$(for pid in $pids; do cut -d ' ' -f 39 /proc/$pid/stat; done | sort -u | wc -l)
 kill $pids
 wait
-test "$cpus" -ge 2
 echo "init: $cpus CPUs ran 4 busy processes"
+test "$cpus" -ge 2
 echo "init: all checks passed, starting an interactive shell"
 exec sh -i

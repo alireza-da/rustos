@@ -26,6 +26,11 @@ pub fn run() {
         mm::free_frame(b);
     }
 
+    // A user copy from an unmapped address stops at the fault instead of crashing.
+    let mut buf = [0u8; 8];
+    let left = unsafe { arch::copy_user(buf.as_mut_ptr(), 0x1000_0000 as *const u8, 8) };
+    assert_eq!(left, 8, "faulting user copy");
+
     let t = arch::ticks();
     while arch::ticks() < t + 3 {
         arch::wait_for_interrupt();
