@@ -24,6 +24,7 @@ static IDT: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
         idt[vector].set_handler_fn(ignore);
     }
     idt[apic::TIMER_VECTOR].set_handler_fn(timer);
+    idt[apic::HALT_VECTOR].set_handler_fn(halt);
     idt[apic::SPURIOUS_VECTOR].set_handler_fn(ignore);
     idt
 });
@@ -33,11 +34,30 @@ pub fn init() {
 }
 
 extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
+    let user = enter(&frame);
     println!("int3 at {:#x}", frame.instruction_pointer.as_u64());
+    leave(user);
 }
 
 fn from_user(frame: &InterruptStackFrame) -> bool {
     frame.code_segment.rpl() == PrivilegeLevel::Ring3
+}
+
+/// Every handler starts with this: from user mode, GS still holds the program's value, so
+/// swap in this CPU's (see `cpu`). Returns whether it did, for `leave`.
+fn enter(frame: &InterruptStackFrame) -> bool {
+    let user = from_user(frame);
+    if user {
+        unsafe { core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags)) };
+    }
+    user
+}
+
+/// Every handler that returns ends with this, undoing `enter`.
+fn leave(user: bool) {
+    if user {
+        unsafe { core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags)) };
+    }
 }
 
 /// A fault in user mode kills that process with `sig`, never the kernel.
@@ -49,21 +69,25 @@ fn kill_if_user(frame: &InterruptStackFrame, sig: usize, what: core::fmt::Argume
 }
 
 extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
+    enter(&frame);
     kill_if_user(&frame, SIGFPE, format_args!("divide error"));
     panic!("divide error\n{frame:#?}");
 }
 
 extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
+    enter(&frame);
     kill_if_user(&frame, SIGILL, format_args!("invalid opcode"));
     panic!("invalid opcode\n{frame:#?}");
 }
 
 extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u64) {
+    enter(&frame);
     kill_if_user(&frame, SIGSEGV, format_args!("general protection fault"));
     panic!("general protection fault (error {code:#x})\n{frame:#?}");
 }
 
 extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
+    enter(&frame);
     let addr = Cr2::read_raw();
     kill_if_user(
         &frame,
@@ -78,12 +102,20 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, _code: u64) -
 }
 
 extern "x86-interrupt" fn timer(frame: InterruptStackFrame) {
+    let user = enter(&frame);
     apic::tick(); // EOI first: the scheduler may switch away before this handler returns
-    crate::tty::poll_input();
+    if super::cpu::index() == 0 {
+        crate::tty::poll_input();
+    }
     crate::sched::tick();
-    if from_user(&frame) {
+    if user {
         crate::signal::on_user_tick();
     }
+    leave(user);
+}
+
+extern "x86-interrupt" fn halt(_frame: InterruptStackFrame) {
+    super::halt()
 }
 
 extern "x86-interrupt" fn ignore(_frame: InterruptStackFrame) {}

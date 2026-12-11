@@ -1,11 +1,13 @@
 mod acpi;
 mod apic;
+mod cpu;
 mod gdt;
 mod idt;
 mod paging;
 mod signal;
 mod syscall;
 
+pub use cpu::{count as cpu_count, index as cpu_index, start_others as start_cpus};
 pub use paging::{
     Prot, current_root, fork_address_space, free_address_space, map_user, mapped_page,
     new_address_space, protect_user, unmap_user, user_page, user_regions,
@@ -20,8 +22,7 @@ use limine::request::TscFrequencyRequest;
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
 use x86_64::instructions::random::RdRand;
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
-use x86_64::registers::model_specific::{Efer, EferFlags, FsBase};
+use x86_64::registers::model_specific::FsBase;
 use x86_64::structures::paging::PageTableFlags as Flags;
 
 /// Kernel virtual layout. Limine places the HHDM (0xffff_8000_0000_0000 with 4-level paging)
@@ -58,7 +59,7 @@ unsafe fn inb(port: u16) -> u8 {
     val
 }
 
-/// Serial console, CPU tables and exception handlers: enough to report any early fault.
+/// Serial console, this CPU's tables and exception handlers: enough to report any early fault.
 pub fn early_init() {
     // COM1 at 115200 8N1, FIFO on, UART interrupts off.
     unsafe {
@@ -70,19 +71,7 @@ pub fn early_init() {
         outb(COM1 + 2, 0xC7); // enable + clear FIFOs
         outb(COM1 + 4, 0x03); // DTR + RTS
     }
-    gdt::init();
-    idt::init();
-    // Needed for NO_EXECUTE mappings; every x86_64 CPU supports it.
-    unsafe { Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE)) };
-    // SSE for user programs (the kernel itself is soft-float and never touches it).
-    unsafe {
-        Cr0::update(|f| {
-            f.remove(Cr0Flags::EMULATE_COPROCESSOR);
-            f.insert(Cr0Flags::MONITOR_COPROCESSOR);
-        });
-        Cr4::update(|f| f.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE));
-    }
-    syscall::init();
+    cpu::init_boot_cpu();
 }
 
 /// Needs the frame allocator: maps the local APIC, starts the timer, enables interrupts.
@@ -93,15 +82,28 @@ pub fn init() {
 }
 
 /// Installs a thread's CPU context on switch-in: its kernel entry stack, and for user
-/// threads its address space and TLS base. Kernel threads (root 0) run in any address space.
+/// threads its address space and TLS base. Kernel threads (root 0) run in the kernel's
+/// address space, so no CPU keeps a user address space loaded that may be freed meanwhile.
 pub fn activate(kstack_top: usize, root: u64, tls: u64) {
     if kstack_top != 0 {
-        gdt::set_kernel_stack(kstack_top);
-        unsafe { syscall::KERNEL_RSP = kstack_top };
+        let cpu = cpu::this();
+        cpu.tables.tss.privilege_stack_table[0] = VirtAddr::new(kstack_top as u64);
+        cpu.kernel_rsp = kstack_top;
     }
+    paging::switch_root(if root == 0 {
+        paging::kernel_root()
+    } else {
+        root
+    });
     if root != 0 {
-        paging::switch_root(root);
         FsBase::write(VirtAddr::new(tls));
+    }
+}
+
+/// Stops the other CPUs (on panic), so only this one keeps printing.
+pub fn halt_others() {
+    if cpu::count() > 1 {
+        apic::send_all_others(apic::HALT_VECTOR);
     }
 }
 
@@ -165,10 +167,21 @@ pub fn init_thread_stack(top: usize, arg: usize) -> usize {
 pub fn init_user_thread_stack(top: usize, regs: &UserRegs) -> usize {
     let at = (top & !0xF) - size_of::<UserRegs>();
     unsafe { (at as *mut UserRegs).write(regs.clone()) };
-    // switch_context pops six registers, then returns into `restore` with rsp at `regs`.
+    // switch_context pops six registers, then returns into `user_start` with rsp at `regs`.
     let frame = (at - 7 * 8) as *mut [usize; 7];
-    unsafe { frame.write([0, 0, 0, 0, 0, 0, syscall::restore as *const () as usize]) };
+    unsafe { frame.write([0, 0, 0, 0, 0, 0, user_start as *const () as usize]) };
     frame as usize
+}
+
+/// First switch-in of a forked user thread: finish the switch, then return to user mode.
+#[unsafe(naked)]
+unsafe extern "C" fn user_start() -> ! {
+    naked_asm!(
+        "call {finish}",
+        "jmp {restore}",
+        finish = sym crate::sched::finish_switch,
+        restore = sym syscall::restore,
+    )
 }
 
 /// User FPU/SSE registers (FXSAVE layout). The kernel is soft-float and never touches them,
@@ -209,7 +222,7 @@ pub fn putc(byte: u8) {
     }
 }
 
-/// /proc/cpuinfo for the (single) CPU, in Linux's x86 format.
+/// /proc/cpuinfo in Linux's x86 format: one block per CPU (all alike).
 pub fn cpuinfo() -> alloc::string::String {
     use core::arch::x86_64::__cpuid;
     let regs = |leaf| __cpuid(leaf);
@@ -267,17 +280,22 @@ pub fn cpuinfo() -> alloc::string::String {
         .map(|&(_, _, n)| n)
         .collect();
     let mhz = tsc_hz() as f64 / 1e6;
-    alloc::format!(
-        "processor\t: 0\nvendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model}\n\
-         model name\t: {}\nstepping\t: {}\ncpu MHz\t\t: {mhz:.3}\nphysical id\t: 0\n\
-         siblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nfpu\t\t: yes\nflags\t\t: {}\n\
-         bogomips\t: {:.2}\naddress sizes\t: 48 bits virtual\n\n",
-        alloc::string::String::from_utf8_lossy(&vendor),
-        brand.trim_matches(['\0', ' ']),
-        f.eax & 0xf,
-        flags.join(" "),
-        mhz * 2.0,
-    )
+    let n = cpu::count();
+    let mut out = alloc::string::String::new();
+    for i in 0..n {
+        out += &alloc::format!(
+            "processor\t: {i}\nvendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model}\n\
+             model name\t: {}\nstepping\t: {}\ncpu MHz\t\t: {mhz:.3}\nphysical id\t: 0\n\
+             siblings\t: {n}\ncore id\t\t: {i}\ncpu cores\t: {n}\napicid\t\t: {i}\n\
+             fpu\t\t: yes\nflags\t\t: {}\nbogomips\t: {:.2}\naddress sizes\t: 48 bits virtual\n\n",
+            alloc::string::String::from_utf8_lossy(&vendor),
+            brand.trim_matches(['\0', ' ']),
+            f.eax & 0xf,
+            flags.join(" "),
+            mhz * 2.0,
+        );
+    }
+    out
 }
 
 /// A byte typed on the serial console, if any.

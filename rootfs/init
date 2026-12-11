@@ -94,5 +94,19 @@ free
 umount /tmp
 ! grep -q ' /tmp ' /proc/mounts
 echo "init: files, devices and /proc work"
+# SMP: every CPU is visible, and busy processes spread over more than one.
+test "$(nproc)" = 4
+test "$(grep -c ^processor /proc/cpuinfo)" = 4
+pids=
+for i in 1 2 3 4; do
+    sh -c 'while :; do :; done' &
+    pids="$pids $!"
+done
+sleep 0.5
+cpus=$(for pid in $pids; do cut -d ' ' -f 39 /proc/$pid/stat; done | sort -u | wc -l)
+kill $pids
+wait
+test "$cpus" -ge 2
+echo "init: $cpus CPUs ran 4 busy processes"
 echo "init: all checks passed, starting an interactive shell"
 exec sh -i

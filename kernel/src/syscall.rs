@@ -180,6 +180,14 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::UMASK => vfs::set_umask(a[0]),
         nr::UNAME => uname(a[0]),
         nr::SYSINFO => sysinfo(a[0]),
+        nr::SCHED_YIELD => {
+            sched::yield_now();
+            Ok(0)
+        }
+        nr::SCHED_GETAFFINITY => cpu_mask(a[1], a[2]),
+        // shortcut: affinity is accepted and ignored; every thread may run on every CPU.
+        nr::SCHED_SETAFFINITY => Ok(0),
+        nr::GETCPU => getcpu(a[0], a[1]),
         nr::REBOOT => reboot(a[0], a[1], a[2]),
         nr::GETRLIMIT => rlimit(a[0], a[1]),
         nr::PRLIMIT64 => rlimit(a[1], a[3]),
@@ -821,6 +829,27 @@ fn reboot(magic1: usize, magic2: usize, cmd: usize) -> Result {
         0x89AB_CDEF | 0 => Ok(0), // Ctrl-Alt-Del on/off: there is no such key on a serial line
         _ => Err(EINVAL),
     }
+}
+
+/// sched_getaffinity: every online CPU. Returns the size of the kernel's CPU mask.
+fn cpu_mask(len: usize, mask: usize) -> Result {
+    const MASK_BYTES: usize = 8; // up to 64 CPUs
+    if len < MASK_BYTES {
+        return Err(EINVAL);
+    }
+    let bits = u64::MAX >> (64 - arch::cpu_count());
+    copy_out(mask, &bits.to_le_bytes())?;
+    Ok(MASK_BYTES)
+}
+
+fn getcpu(cpu: usize, node: usize) -> Result {
+    if cpu != 0 {
+        copy_out(cpu, &(arch::cpu_index() as u32).to_le_bytes())?;
+    }
+    if node != 0 {
+        copy_out(node, &0u32.to_le_bytes())?;
+    }
+    Ok(0)
 }
 
 fn sysinfo(buf: usize) -> Result {

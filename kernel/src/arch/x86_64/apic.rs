@@ -1,14 +1,17 @@
-//! Local APIC periodic timer. The legacy 8259 PIC is masked; device IRQs will go through the I/O APIC.
+//! Local APIC: each CPU's periodic timer, and interrupts between CPUs. The legacy 8259 PIC
+//! is masked; device IRQs will go through the I/O APIC.
 
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
 use x86_64::registers::model_specific::Msr;
 
-use super::{map_phys, outb, rdtsc};
+use super::{cpu, map_phys, outb, rdtsc};
 
 pub const PIC_BASE: u8 = 0x20;
 pub const TIMER_VECTOR: u8 = 0x30;
+/// Stops a CPU for good (another CPU panicked).
+pub const HALT_VECTOR: u8 = 0xF0;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 pub const HZ: u64 = 1000;
 
@@ -16,10 +19,14 @@ pub static TICKS: AtomicU64 = AtomicU64::new(0);
 /// Firmware may hand over in x2APIC mode (MSR access); otherwise registers are MMIO here.
 static X2APIC: AtomicBool = AtomicBool::new(false);
 static MMIO: AtomicUsize = AtomicUsize::new(0);
+/// Timer count for one tick, measured once on the boot CPU (all CPUs share the bus clock).
+static TICK_COUNT: AtomicU32 = AtomicU32::new(0);
 
 const IA32_APIC_BASE: u32 = 0x1B;
 const EOI: u32 = 0xB0;
 const SVR: u32 = 0xF0;
+const ICR_LOW: u32 = 0x300;
+const ICR_HIGH: u32 = 0x310;
 const LVT_TIMER: u32 = 0x320;
 const TIMER_INIT: u32 = 0x380;
 const TIMER_CURRENT: u32 = 0x390;
@@ -41,6 +48,7 @@ fn write(reg: u32, val: u32) {
     }
 }
 
+/// Boot CPU: finds the APIC, calibrates the timer and starts it.
 pub fn init(tsc_hz: u64) {
     mask_pic();
     let base = unsafe { Msr::new(IA32_APIC_BASE).read() };
@@ -50,9 +58,7 @@ pub fn init(tsc_hz: u64) {
         let regs = map_phys(base & 0x000F_FFFF_FFFF_F000, 4096, false);
         MMIO.store(regs, Relaxed);
     }
-    write(SVR, 0x100 | SPURIOUS_VECTOR as u32); // software-enable the APIC
-    write(TIMER_DIVIDE, 0b0011); // bus clock / 16
-
+    enable();
     // Calibrate against the TSC over 1 ms: long enough for accuracy, short for boot time.
     write(TIMER_INIT, u32::MAX);
     let start = rdtsc();
@@ -61,14 +67,41 @@ pub fn init(tsc_hz: u64) {
     }
     let per_ms = u32::MAX - read(TIMER_CURRENT);
     assert!(per_ms > 0, "APIC timer is not counting");
+    TICK_COUNT.store((per_ms as u64 * 1000 / HZ) as u32, Relaxed);
+    start_timer();
+}
 
+/// Every other CPU, after the boot CPU's `init`.
+pub fn init_other() {
+    enable();
+    start_timer();
+}
+
+fn enable() {
+    write(SVR, 0x100 | SPURIOUS_VECTOR as u32); // software-enable the APIC
+    write(TIMER_DIVIDE, 0b0011); // bus clock / 16
+}
+
+fn start_timer() {
     write(LVT_TIMER, TIMER_VECTOR as u32 | 1 << 17); // periodic, unmasked
-    write(TIMER_INIT, (per_ms as u64 * 1000 / HZ) as u32);
+    write(TIMER_INIT, TICK_COUNT.load(Relaxed));
 }
 
 pub fn tick() {
-    TICKS.fetch_add(1, Relaxed);
+    if cpu::index() == 0 {
+        TICKS.fetch_add(1, Relaxed);
+    }
     write(EOI, 0);
+}
+
+/// Interrupts every CPU but this one with `vector`.
+pub fn send_all_others(vector: u8) {
+    const ASSERT: u32 = 1 << 14;
+    const ALL_BUT_SELF: u32 = 0b11 << 18;
+    if !X2APIC.load(Relaxed) {
+        write(ICR_HIGH, 0);
+    }
+    write(ICR_LOW, vector as u32 | ASSERT | ALL_BUT_SELF);
 }
 
 /// Remaps the 8259 PICs away from CPU exception vectors, then masks every line.

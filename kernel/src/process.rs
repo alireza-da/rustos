@@ -174,6 +174,8 @@ pub struct Info {
     pub sid: u64,
     /// Linux state letter: R (running), S (sleeping or ready), T (stopped), Z (zombie).
     pub state: char,
+    /// CPU it runs on, or last ran on.
+    pub cpu: usize,
     pub start_us: u64,
     /// None once it has exited (its memory and files are gone).
     pub process: Option<Arc<Mutex<Process>>>,
@@ -186,12 +188,13 @@ pub fn pids() -> Vec<u64> {
 }
 
 pub fn info(pid: u64) -> Option<Info> {
+    let (cpu, running) = sched::whereabouts(pid).unwrap_or((0, false));
     let table = TABLE.lock();
     let e = table.get(&pid)?;
     let state = match e.state {
         State::Zombie(_) => 'Z',
         State::Stopped { .. } => 'T',
-        _ if pid == sched::current_id() => 'R',
+        _ if running => 'R',
         _ => 'S',
     };
     Some(Info {
@@ -199,6 +202,7 @@ pub fn info(pid: u64) -> Option<Info> {
         pgid: e.pgid,
         sid: e.sid,
         state,
+        cpu,
         start_us: e.start_us,
         process: e.process.upgrade(),
         signals: e.signals.clone(),

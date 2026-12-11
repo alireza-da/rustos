@@ -107,8 +107,15 @@ extern "C" fn kmain() -> ! {
     }
     println!("mm: {} MiB usable", mm::usable_bytes() >> 20);
 
-    sched::init();
+    sched::init_cpu();
     arch::init();
+    let t1 = arch::now_us();
+    arch::start_cpus(ap_main);
+    println!(
+        "smp: {} CPUs, started in {} us",
+        arch::cpu_count(),
+        arch::now_us() - t1
+    );
 
     // Like Linux's rest_init(): the rest of startup runs as a normal thread, because this
     // thread is now the idle thread and only gets the CPU when nothing else is ready.
@@ -125,6 +132,19 @@ extern "C" fn kmain() -> ! {
         let errno = process::start_init("/init", &["HOME=/", "TERM=linux"]);
         panic!("cannot run /init: errno {errno}");
     });
+    idle()
+}
+
+/// Every other CPU, once the boot CPU has started it.
+fn ap_main() -> ! {
+    sched::init_cpu();
+    arch::irq_restore(true);
+    idle()
+}
+
+/// What each CPU's boot thread does from then on: run whatever is ready, else sleep until
+/// the next interrupt.
+fn idle() -> ! {
     loop {
         sched::yield_now();
         arch::wait_for_interrupt();
@@ -133,6 +153,7 @@ extern "C" fn kmain() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    arch::halt_others();
     let _ = writeln!(Serial, "kernel panic: {info}");
     arch::halt()
 }
