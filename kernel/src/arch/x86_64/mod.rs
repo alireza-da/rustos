@@ -1,3 +1,4 @@
+mod acpi;
 mod apic;
 mod gdt;
 mod idt;
@@ -13,7 +14,7 @@ pub use signal::{enter_signal_handler, return_from_signal_handler};
 pub use syscall::{UserRegs, enter_user, nr};
 
 use core::arch::{asm, naked_asm};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use limine::request::TscFrequencyRequest;
 use x86_64::VirtAddr;
@@ -40,6 +41,12 @@ const COM1: u16 = 0x3F8;
 unsafe fn outb(port: u16, val: u8) {
     unsafe {
         asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags))
+    }
+}
+
+unsafe fn outw(port: u16, val: u16) {
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags))
     }
 }
 
@@ -288,6 +295,53 @@ pub fn halt() -> ! {
 
 pub fn wait_for_interrupt() {
     x86_64::instructions::hlt();
+}
+
+/// Maps `len` bytes of physical memory at `phys` into kernel space and returns the address
+/// `phys` lands at: firmware tables if `cached`, else device registers (uncached).
+// shortcut: mappings are never removed; add unmapping when drivers can be unloaded.
+fn map_phys(phys: u64, len: usize, cached: bool) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(MMIO_BASE);
+    let first = phys & !0xFFF;
+    let pages = (phys + len as u64 - first).div_ceil(4096) as usize;
+    let virt = NEXT.fetch_add(pages * 4096, Ordering::Relaxed);
+    let mut flags = Flags::WRITABLE | Flags::NO_EXECUTE;
+    if !cached {
+        flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH;
+    }
+    for i in 0..pages {
+        let at = i * 4096;
+        paging::map(virt + at, first + at as u64, flags).expect("cannot map physical memory");
+    }
+    virt + (phys - first) as usize
+}
+
+/// Powers the machine off (ACPI S5), or halts if that fails.
+pub fn poweroff() -> ! {
+    acpi::poweroff();
+    println!("reboot: power off failed, halting");
+    halt()
+}
+
+/// Resets the machine: the ACPI reset register, then the PCI reset port (0xCF9), then the
+/// keyboard controller, then a triple fault.
+pub fn reboot() -> ! {
+    acpi::reset();
+    unsafe {
+        outb(0xCF9, 0x06); // full reset
+        while inb(0x64) & 2 != 0 {} // keyboard controller input buffer busy
+        outb(0x64, 0xFE); // pulse the reset line
+    }
+    // An empty IDT turns the next interrupt into a triple fault, which resets the CPU.
+    let empty = x86_64::structures::DescriptorTablePointer {
+        limit: 0,
+        base: VirtAddr::new(0),
+    };
+    unsafe {
+        x86_64::instructions::tables::lidt(&empty);
+        asm!("int3", options(nomem, nostack));
+    }
+    halt()
 }
 
 /// Maps one 4 KiB kernel data page (writable, non-executable).

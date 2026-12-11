@@ -1,12 +1,11 @@
 //! Local APIC periodic timer. The legacy 8259 PIC is masked; device IRQs will go through the I/O APIC.
 
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use x86_64::registers::model_specific::Msr;
-use x86_64::structures::paging::PageTableFlags as Flags;
 
-use super::{MMIO_BASE, outb, paging, rdtsc};
+use super::{map_phys, outb, rdtsc};
 
 pub const PIC_BASE: u8 = 0x20;
 pub const TIMER_VECTOR: u8 = 0x30;
@@ -14,8 +13,9 @@ pub const SPURIOUS_VECTOR: u8 = 0xFF;
 pub const HZ: u64 = 1000;
 
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
-/// Firmware may hand over in x2APIC mode (MSR access); otherwise registers are MMIO.
+/// Firmware may hand over in x2APIC mode (MSR access); otherwise registers are MMIO here.
 static X2APIC: AtomicBool = AtomicBool::new(false);
+static MMIO: AtomicUsize = AtomicUsize::new(0);
 
 const IA32_APIC_BASE: u32 = 0x1B;
 const EOI: u32 = 0xB0;
@@ -29,7 +29,7 @@ fn read(reg: u32) -> u32 {
     if X2APIC.load(Relaxed) {
         unsafe { Msr::new(0x800 + (reg >> 4)).read() as u32 }
     } else {
-        unsafe { ((MMIO_BASE + reg as usize) as *const u32).read_volatile() }
+        unsafe { ((MMIO.load(Relaxed) + reg as usize) as *const u32).read_volatile() }
     }
 }
 
@@ -37,7 +37,7 @@ fn write(reg: u32, val: u32) {
     if X2APIC.load(Relaxed) {
         unsafe { Msr::new(0x800 + (reg >> 4)).write(val as u64) }
     } else {
-        unsafe { ((MMIO_BASE + reg as usize) as *mut u32).write_volatile(val) }
+        unsafe { ((MMIO.load(Relaxed) + reg as usize) as *mut u32).write_volatile(val) }
     }
 }
 
@@ -47,8 +47,8 @@ pub fn init(tsc_hz: u64) {
     if base & (1 << 10) != 0 {
         X2APIC.store(true, Relaxed);
     } else {
-        let flags = Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH;
-        paging::map(MMIO_BASE, base & 0x000F_FFFF_FFFF_F000, flags).expect("cannot map local APIC");
+        let regs = map_phys(base & 0x000F_FFFF_FFFF_F000, 4096, false);
+        MMIO.store(regs, Relaxed);
     }
     write(SVR, 0x100 | SPURIOUS_VECTOR as u32); // software-enable the APIC
     write(TIMER_DIVIDE, 0b0011); // bus clock / 16

@@ -22,7 +22,7 @@ const DYNAMIC: &[&str] = &["/usr/bin/cat", "/usr/bin/ls"];
 /// appeared and a short pause has passed (so the shell has started the command before ^C
 /// or ^Z). Text after ^C waits for its echo: typed at once, the dying foreground program
 /// could read it first, as on Linux. Drives the interactive shell /init ends in: line input, ^C and ^Z on foreground
-/// jobs, `fg`, and finally `exit 0`, which produces BOOT_OK.
+/// jobs, `fg`, and finally `poweroff -f`, which produces BOOT_OK and must make QEMU exit.
 const CONSOLE_SCRIPT: &[(&str, &str)] = &[
     (
         "starting an interactive shell",
@@ -38,12 +38,12 @@ const CONSOLE_SCRIPT: &[(&str, &str)] = &[
     ("usr/bin/cat", "meow\n"),
     ("meow", "\x03"),
     ("^C", "echo $((6*7))\n"),
-    ("42", "exit 0\n"),
+    ("42", "poweroff -f\n"),
 ];
 /// First line /init prints: the boot time reported is QEMU start to here.
 const USER_STARTED: &str = "init: busybox sh running";
-/// Printed by the kernel when /init (rootfs/init, run by busybox sh) exits cleanly.
-const BOOT_OK: &str = "user: pid 1 exited with status 0";
+/// Printed by the kernel when the shell /init ends in runs `poweroff -f`.
+const BOOT_OK: &str = "reboot: Power down";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -351,10 +351,19 @@ fn boot_test(iso: &Path) -> Result {
             }
         };
         let elapsed = start.elapsed();
+        // After BOOT_OK the machine must switch itself off (ACPI) and QEMU exit.
+        let mut off = false;
+        while ok && !off && start.elapsed() - elapsed < Duration::from_secs(5) {
+            off = child.try_wait()?.is_some();
+            thread::sleep(Duration::from_millis(10));
+        }
         let _ = child.kill();
         let _ = child.wait();
         if !ok {
             return Err(format!("{fw}: kernel did not reach {BOOT_OK:?}").into());
+        }
+        if !off {
+            return Err(format!("{fw}: QEMU still running after power down").into());
         }
         let user_start = user_start.ok_or(format!("{fw}: {USER_STARTED:?} never printed"))?;
         println!(
