@@ -1,13 +1,14 @@
 //! Spinlock that masks interrupts while held, so data can be shared between threads and
-//! interrupt handlers without deadlock (an IRQ can never interrupt its own CPU's lock holder).
+//! interrupt handlers without deadlock (an IRQ can never interrupt its own CPU's lock holder),
+//! and the process lock, which catches a thread locking it twice.
 
 use core::hint::spin_loop;
-use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use core::sync::atomic::{AtomicBool, AtomicU64};
 
 use lock_api::{GuardNoSend, RawMutex};
 
-use crate::arch;
+use crate::{arch, sched};
 
 pub type IrqMutex<T> = lock_api::Mutex<RawIrqSpinlock, T>;
 
@@ -56,5 +57,60 @@ unsafe impl RawMutex for RawIrqSpinlock {
         let on = self.irqs_were_on.load(Relaxed);
         self.locked.store(false, Release);
         arch::irq_restore(on);
+    }
+}
+
+/// Lock for a process's state. Taking it again on the thread that holds it panics instead of
+/// spinning forever: the usual cause is a path lookup (procfs locks the process) made while
+/// holding it. Release it before calling into the filesystem.
+pub type ProcessMutex<T> = lock_api::Mutex<RawProcessLock, T>;
+
+pub struct RawProcessLock {
+    locked: AtomicBool,
+    /// Thread id of the holder, or NO_OWNER. Only the holder stores its own id.
+    owner: AtomicU64,
+}
+
+const NO_OWNER: u64 = u64::MAX;
+
+impl RawProcessLock {
+    fn acquire(&self) -> bool {
+        self.locked
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_ok()
+    }
+}
+
+unsafe impl RawMutex for RawProcessLock {
+    const INIT: Self = Self {
+        locked: AtomicBool::new(false),
+        owner: AtomicU64::new(NO_OWNER),
+    };
+    // The owner is a thread, so the guard must stay on the thread that took it.
+    type GuardMarker = GuardNoSend;
+
+    fn lock(&self) {
+        let me = sched::current_id();
+        assert!(
+            self.owner.load(Relaxed) != me,
+            "deadlock: thread {me} locked a process it already holds"
+        );
+        while !self.acquire() {
+            spin_loop();
+        }
+        self.owner.store(me, Relaxed);
+    }
+
+    fn try_lock(&self) -> bool {
+        let ok = self.acquire();
+        if ok {
+            self.owner.store(sched::current_id(), Relaxed);
+        }
+        ok
+    }
+
+    unsafe fn unlock(&self) {
+        self.owner.store(NO_OWNER, Relaxed);
+        self.locked.store(false, Release);
     }
 }
