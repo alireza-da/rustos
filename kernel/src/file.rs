@@ -226,6 +226,11 @@ impl OpenFile {
         }
     }
 
+    /// A regular (or generated proc) file, where reads go on to the end of the request.
+    pub fn is_regular(&self) -> bool {
+        matches!(&self.target, Target::Inode(n) if matches!(n.kind, Kind::File(_) | Kind::Proc(_)))
+    }
+
     pub fn inode(&self) -> Option<&Arc<Inode>> {
         match &self.target {
             Target::Inode(node) => Some(node),

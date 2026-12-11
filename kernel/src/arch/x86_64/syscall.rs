@@ -35,6 +35,7 @@ pub mod nr {
     pub const ACCESS: usize = 21;
     pub const PIPE: usize = 22;
     pub const SCHED_YIELD: usize = 24;
+    pub const MADVISE: usize = 28;
     pub const DUP: usize = 32;
     pub const DUP2: usize = 33;
     pub const PAUSE: usize = 34;
@@ -97,6 +98,7 @@ pub mod nr {
     pub const GETTID: usize = 186;
     pub const TKILL: usize = 200;
     pub const TIME: usize = 201;
+    pub const FUTEX: usize = 202;
     pub const SCHED_SETAFFINITY: usize = 203;
     pub const SCHED_GETAFFINITY: usize = 204;
     pub const GETDENTS64: usize = 217;
@@ -128,6 +130,7 @@ pub mod nr {
     pub const GETRANDOM: usize = 318;
     pub const STATX: usize = 332;
     pub const RSEQ: usize = 334;
+    pub const CLONE3: usize = 435;
     pub const FACCESSAT2: usize = 439;
 }
 

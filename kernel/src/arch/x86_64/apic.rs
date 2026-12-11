@@ -12,6 +12,8 @@ pub const PIC_BASE: u8 = 0x20;
 pub const TIMER_VECTOR: u8 = 0x30;
 /// Stops a CPU for good (another CPU panicked).
 pub const HALT_VECTOR: u8 = 0xF0;
+/// Drops this CPU's cached user translations (see `paging::flush_tlb`).
+pub const FLUSH_VECTOR: u8 = 0xF1;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 pub const HZ: u64 = 1000;
 
@@ -91,7 +93,28 @@ pub fn tick() {
     if cpu::index() == 0 {
         TICKS.fetch_add(1, Relaxed);
     }
+    eoi();
+}
+
+pub fn eoi() {
     write(EOI, 0);
+}
+
+/// Interrupts the CPU whose local APIC id is `dest` with `vector`. Interrupts must be off,
+/// so nothing on this CPU sends in between the two xAPIC register writes.
+pub fn send(dest: u32, vector: u8) {
+    const ASSERT: u32 = 1 << 14;
+    const PENDING: u32 = 1 << 12;
+    if X2APIC.load(Relaxed) {
+        let icr = (dest as u64) << 32 | (vector as u32 | ASSERT) as u64;
+        unsafe { Msr::new(0x830).write(icr) };
+    } else {
+        while read(ICR_LOW) & PENDING != 0 {
+            core::hint::spin_loop(); // older xAPICs drop an IPI sent before the last one left
+        }
+        write(ICR_HIGH, dest << 24);
+        write(ICR_LOW, vector as u32 | ASSERT);
+    }
 }
 
 /// Interrupts every CPU but this one with `vector`.

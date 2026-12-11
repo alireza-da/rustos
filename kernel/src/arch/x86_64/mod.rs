@@ -9,7 +9,7 @@ mod syscall;
 
 pub use cpu::{count as cpu_count, index as cpu_index, start_others as start_cpus};
 pub use paging::{
-    Prot, current_root, fork_address_space, free_address_space, map_user, mapped_page,
+    Prot, current_root, flush_tlb, fork_address_space, free_address_space, map_user, mapped_page,
     new_address_space, protect_user, unmap_user, user_page, user_regions,
 };
 pub use signal::{enter_signal_handler, return_from_signal_handler};
@@ -207,6 +207,34 @@ pub fn save_fpu(state: &mut FpuState) {
 
 pub fn restore_fpu(state: &FpuState) {
     unsafe { asm!("fxrstor64 [{}]", in(reg) state.0.as_ptr(), options(nostack, readonly)) }
+}
+
+/// Copies `len` bytes from `src` to `dst`, one of them in user memory. A page fault there
+/// (another thread unmapped it) ends the copy early instead of crashing the kernel: the page
+/// fault handler resumes at the fixup label. Returns how many bytes were not copied.
+#[unsafe(naked)]
+pub unsafe extern "C" fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    naked_asm!(
+        "mov rcx, rdx",
+        ".globl rustos_copy_user_fault",
+        "rustos_copy_user_fault:",
+        "rep movsb",
+        ".globl rustos_copy_user_fixup",
+        "rustos_copy_user_fixup:",
+        "mov rax, rcx",
+        "ret",
+    )
+}
+
+unsafe extern "C" {
+    static rustos_copy_user_fault: u8;
+    static rustos_copy_user_fixup: u8;
+}
+
+/// Where a kernel page fault at `rip` resumes, if it is `copy_user` touching user memory.
+fn user_copy_fixup(rip: u64) -> Option<u64> {
+    let fault = &raw const rustos_copy_user_fault as u64;
+    (rip == fault).then_some(&raw const rustos_copy_user_fixup as u64)
 }
 
 #[unsafe(naked)]

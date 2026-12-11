@@ -10,6 +10,8 @@ use std::{env, fs, thread};
 const TARGET: &str = "x86_64-unknown-none";
 /// Target for user programs: ordinary static Linux binaries.
 const USER_TARGET: &str = "x86_64-unknown-linux-musl";
+/// The same programs dynamically linked against the host's glibc, as most distro binaries are.
+const GLIBC_TARGET: &str = "x86_64-unknown-linux-gnu";
 const LIMINE_TAG: &str = "v11.4.1-binary";
 const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 const OVMF: &str = "/usr/share/ovmf/OVMF.fd";
@@ -103,6 +105,8 @@ fn build(release: bool) -> Result<PathBuf> {
         "--release",
         "--target",
         USER_TARGET,
+        "--target",
+        GLIBC_TARGET,
     ]))?;
 
     // Directory name carries the tag, so bumping LIMINE_TAG refetches.
@@ -132,9 +136,10 @@ fn build(release: bool) -> Result<PathBuf> {
     fs::create_dir_all(&efi)?;
     fs::copy(&kernel, iso_root.join("boot/kernel"))?;
     let hello = fs::read(target.join(USER_TARGET).join("release/hello"))?;
+    let glibc_hello = target.join(GLIBC_TARGET).join("release/hello");
     fs::write(
         iso_root.join("boot/initramfs.cpio"),
-        initramfs(root, hello)?,
+        initramfs(root, hello, &glibc_hello)?,
     )?;
     fs::copy(root.join("xtask/limine.conf"), boot.join("limine.conf"))?;
     for f in [
@@ -176,9 +181,10 @@ fn build(release: bool) -> Result<PathBuf> {
 }
 
 /// Root filesystem as a cpio "newc" archive, the format Linux initramfs uses:
-/// /init, busybox with a symlink per applet in /bin, the hello test program, and the
-/// DYNAMIC programs with the libraries `ldd` lists for them, at the same paths.
-fn initramfs(root: &Path, hello: Vec<u8>) -> Result<Vec<u8>> {
+/// /init, busybox with a symlink per applet in /bin, the hello test program (static, and
+/// dynamic as hello-glibc), and the DYNAMIC programs, with the libraries `ldd` lists for the
+/// dynamic ones at the same paths.
+fn initramfs(root: &Path, hello: Vec<u8>, glibc_hello: &Path) -> Result<Vec<u8>> {
     let busybox = fs::read(BUSYBOX)
         .map_err(|e| format!("{BUSYBOX}: {e} (install the busybox-static package)"))?;
     let list = Command::new(BUSYBOX).arg("--list").output()?;
@@ -191,14 +197,14 @@ fn initramfs(root: &Path, hello: Vec<u8>) -> Result<Vec<u8>> {
     cpio.add("init", 0o100755, &fs::read(root.join("rootfs/init"))?);
     cpio.add("bin/busybox", 0o100755, &busybox);
     cpio.add("bin/hello", 0o100755, &hello);
+    cpio.add("bin/hello-glibc", 0o100755, &fs::read(glibc_hello)?);
     for applet in String::from_utf8(list.stdout)?.lines() {
         if applet != "busybox" {
             cpio.add(&format!("bin/{applet}"), 0o120777, b"busybox");
         }
     }
-    let mut files = std::collections::BTreeSet::new();
-    for program in DYNAMIC {
-        files.insert(program.to_string());
+    let mut files: std::collections::BTreeSet<_> = DYNAMIC.iter().map(|p| p.to_string()).collect();
+    for program in DYNAMIC.iter().map(Path::new).chain([glibc_hello]) {
         let ldd = Command::new("ldd").arg(program).output()?;
         // Lines are "name => /path (addr)" or "/path (addr)"; vdso has no path.
         for line in String::from_utf8(ldd.stdout)?.lines() {

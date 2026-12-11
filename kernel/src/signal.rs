@@ -1,18 +1,25 @@
-//! POSIX signals with Linux numbers, default actions and handler semantics.
+//! POSIX signals with Linux numbers, default actions and handler semantics, for processes
+//! with any number of threads.
 //!
-//! Signals are delivered when a process returns to user mode from a system call. A timer
+//! Handlers and process-wide pending signals belong to the thread group (`SigState`); each
+//! thread has its own mask and its own pending signals (from tkill/tgkill, and faults). A
+//! process-directed signal is taken by whichever thread doesn't block it first.
+//!
+//! Signals are delivered when a thread returns to user mode from a system call. A timer
 //! interrupt in user mode applies default actions (terminate, stop) so a looping process
 //! can still be killed.
-// shortcut: handlers run only on syscall return; a process spinning in user mode runs its
+// shortcut: handlers run only on syscall return; a thread spinning in user mode runs its
 // handler at its next system call. Deliver from interrupts once they save full registers.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use crate::arch::{self, UserRegs, nr};
+use crate::process::{self, Task};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{EINTR, EINVAL, ERESTARTNOHAND, ERESTARTSYS};
-use crate::{process, sched, syscall};
+use crate::{sched, syscall};
 
 pub const SIGINT: usize = 2;
 pub const SIGQUIT: usize = 3;
@@ -73,46 +80,136 @@ fn default_action(sig: usize) -> Default {
     }
 }
 
-/// A process's signal state; shared with the process table so others can signal it.
-pub struct SigState {
+/// A thread's own signal state.
+pub struct ThreadSig {
+    /// Signals sent to this thread alone.
     pending: AtomicU64,
     blocked: AtomicU64,
-    actions: IrqMutex<[Action; NSIG]>,
     /// The mask sigsuspend replaced, restored when the handler it waited for returns.
     suspend_mask: IrqMutex<Option<u64>>,
+}
+
+impl ThreadSig {
+    pub fn new(blocked: u64) -> ThreadSig {
+        ThreadSig {
+            pending: AtomicU64::new(0),
+            blocked: AtomicU64::new(blocked),
+            suspend_mask: IrqMutex::new(None),
+        }
+    }
+
+    pub fn blocked(&self) -> u64 {
+        self.blocked.load(SeqCst)
+    }
+}
+
+/// How a whole thread group is ending: with `status`, all threads but `keep` (0: all of
+/// them; an exec keeps the thread that calls it).
+#[derive(Clone, Copy)]
+struct GroupExit {
+    status: i32,
+    keep: u64,
+}
+
+/// A thread group's (process's) shared signal state, shared with the process table so
+/// others can signal it: handlers, process-wide pending signals, and its live threads.
+pub struct SigState {
+    pending: AtomicU64,
+    actions: IrqMutex<[Action; NSIG]>,
+    tasks: IrqMutex<Vec<Arc<Task>>>,
+    exit: IrqMutex<Option<GroupExit>>,
+    /// Stopped by a signal: every thread waits on its way back to user mode.
+    stopped: AtomicBool,
 }
 
 impl SigState {
     pub fn new() -> Arc<SigState> {
         Arc::new(SigState {
             pending: AtomicU64::new(0),
-            blocked: AtomicU64::new(0),
             actions: IrqMutex::new([Action::default(); NSIG]),
-            suspend_mask: IrqMutex::new(None),
+            tasks: IrqMutex::new(Vec::new()),
+            exit: IrqMutex::new(None),
+            stopped: AtomicBool::new(false),
         })
     }
 
-    /// The child's state at fork: same handlers and mask, nothing pending.
+    /// The child's state at fork: same handlers, nothing pending, no threads yet.
     pub fn fork(&self) -> Arc<SigState> {
         let child = SigState::new();
-        child
-            .blocked
-            .store(self.blocked.load(Ordering::SeqCst), Ordering::SeqCst);
         *child.actions.lock() = *self.actions.lock();
         child
     }
 
     /// At execve handlers are reset to the default (the code is gone); ignored stays ignored.
-    pub fn exec(&self) {
+    pub fn exec(&self, task: &Task) {
         for a in self.actions.lock().iter_mut() {
             if a.handler != SIG_IGN {
                 *a = Action::default();
             }
         }
-        *self.suspend_mask.lock() = None;
+        *task.sig.suspend_mask.lock() = None;
     }
 
-    /// Pending, blocked, ignored and caught (handled) signal sets, as /proc shows them.
+    pub fn add_task(&self, task: Arc<Task>) {
+        self.tasks.lock().push(task);
+    }
+
+    /// Removes thread `tid`; returns whether it was the last one.
+    pub fn remove_task(&self, tid: u64) -> bool {
+        let mut tasks = self.tasks.lock();
+        tasks.retain(|t| t.tid != tid);
+        tasks.is_empty()
+    }
+
+    pub fn task(&self, tid: u64) -> Option<Arc<Task>> {
+        self.tasks.lock().iter().find(|t| t.tid == tid).cloned()
+    }
+
+    pub fn thread_count(&self) -> usize {
+        self.tasks.lock().len()
+    }
+
+    /// Starts ending every thread with `status` (unless an exit is already under way).
+    pub fn exit_group(&self, status: i32) {
+        self.exit
+            .lock()
+            .get_or_insert(GroupExit { status, keep: 0 });
+        self.stopped.store(false, SeqCst);
+    }
+
+    /// The group's exit status, if it is exiting as a whole.
+    pub fn exit_status(&self) -> Option<i32> {
+        self.exit.lock().filter(|e| e.keep == 0).map(|e| e.status)
+    }
+
+    /// Whether thread `tid` must exit now.
+    pub fn must_exit(&self, tid: u64) -> bool {
+        self.exit.lock().is_some_and(|e| e.keep != tid)
+    }
+
+    /// Execve: ends every other thread, waits until they are gone, and returns true; false
+    /// if the group is already exiting (the caller must exit too).
+    pub fn kill_other_threads(&self, tid: u64) -> bool {
+        {
+            let mut exit = self.exit.lock();
+            if exit.is_some() {
+                return false;
+            }
+            *exit = Some(GroupExit {
+                status: 0,
+                keep: tid,
+            });
+        }
+        self.stopped.store(false, SeqCst);
+        while self.thread_count() > 1 {
+            sched::yield_now();
+        }
+        *self.exit.lock() = None;
+        true
+    }
+
+    /// Pending, blocked, ignored and caught (handled) signal sets, as /proc shows them (the
+    /// first thread's mask and pending signals).
     pub fn sets(&self) -> [u64; 4] {
         let (mut ignored, mut caught) = (0, 0);
         for (i, a) in self.actions.lock().iter().enumerate() {
@@ -122,13 +219,11 @@ impl SigState {
                 _ => caught |= 1 << i,
             }
         }
-        let pending = self.pending.load(Ordering::SeqCst);
-        [
-            pending,
-            self.blocked.load(Ordering::SeqCst),
-            ignored,
-            caught,
-        ]
+        let first = self.tasks.lock().first().cloned();
+        let (own, blocked) = first.map_or((0, 0), |t| {
+            (t.sig.pending.load(SeqCst), t.sig.blocked.load(SeqCst))
+        });
+        [self.pending.load(SeqCst) | own, blocked, ignored, caught]
     }
 
     fn action(&self, sig: usize) -> Action {
@@ -154,79 +249,124 @@ impl SigState {
         self.action(SIGCHLD).flags & SA_NOCLDSTOP == 0
     }
 
-    /// Signals that would be acted on now.
-    fn deliverable(&self) -> u64 {
-        let blocked = self.blocked.load(Ordering::SeqCst) & !UNBLOCKABLE;
-        self.pending.load(Ordering::SeqCst) & !blocked
+    /// Signals thread `t` would act on now.
+    fn deliverable(&self, t: &ThreadSig) -> u64 {
+        let blocked = t.blocked.load(SeqCst) & !UNBLOCKABLE;
+        (self.pending.load(SeqCst) | t.pending.load(SeqCst)) & !blocked
+    }
+
+    /// Takes `sig` off thread `t`'s pending signals, or else the process's.
+    fn take(&self, t: &ThreadSig, sig: usize) {
+        if t.pending.fetch_and(!bit(sig), SeqCst) & bit(sig) == 0 {
+            self.pending.fetch_and(!bit(sig), SeqCst);
+        }
+    }
+
+    /// Whether every thread blocks `sig` (then even an ignored signal stays pending).
+    fn all_block(&self, sig: usize) -> bool {
+        let tasks = self.tasks.lock();
+        !tasks.is_empty()
+            && tasks
+                .iter()
+                .all(|t| t.sig.blocked.load(SeqCst) & bit(sig) != 0)
     }
 }
 
-/// Marks `sig` pending for process `pid`. Ignored signals are dropped, as in Linux, and
-/// so is anything init has no handler for.
-pub fn send(pid: u64, target: &SigState, sig: usize) {
-    if sig == SIGCONT {
-        target.pending.fetch_and(!STOPS, Ordering::SeqCst);
-    } else if STOPS & bit(sig) != 0 {
-        target.pending.fetch_and(!bit(SIGCONT), Ordering::SeqCst);
+/// Whether `sig` sent to process `pid` is dropped on arrival: ignored signals, as in Linux,
+/// and anything init has no handler for. SIGSTOP/SIGCONT/SIGKILL also act on arrival.
+fn filter(pid: u64, target: &SigState, sig: usize) -> bool {
+    if sig == SIGCONT || sig == SIGKILL {
+        target.stopped.store(false, SeqCst); // what wakes a stopped process
     }
-    let blocked = target.blocked.load(Ordering::SeqCst) & bit(sig) != 0;
+    let stops = |p: &AtomicU64| {
+        if sig == SIGCONT {
+            p.fetch_and(!STOPS, SeqCst);
+        } else if STOPS & bit(sig) != 0 {
+            p.fetch_and(!bit(SIGCONT), SeqCst);
+        }
+    };
+    stops(&target.pending);
+    target
+        .tasks
+        .lock()
+        .iter()
+        .for_each(|t| stops(&t.sig.pending));
     let default = target.action(sig).handler == SIG_DFL;
     // SIGCONT is kept even when ignored: it is also what wakes a stopped process.
-    if (pid == 1 && default) || (sig != SIGCONT && !blocked && target.ignores(sig)) {
-        return;
-    }
-    target.pending.fetch_or(bit(sig), Ordering::SeqCst);
+    (pid == 1 && default) || (sig != SIGCONT && !target.all_block(sig) && target.ignores(sig))
 }
 
-fn current() -> Option<Arc<SigState>> {
-    Some(sched::current_process()?.lock().signals.clone())
+/// Marks `sig` pending for process `pid` (any of its threads may take it).
+pub fn send(pid: u64, target: &SigState, sig: usize) {
+    if !filter(pid, target, sig) {
+        target.pending.fetch_or(bit(sig), SeqCst);
+    }
+}
+
+/// Marks `sig` pending for thread `task` alone.
+pub fn send_thread(task: &Task, sig: usize) {
+    if !filter(task.tgid, &task.group, sig) {
+        task.sig.pending.fetch_or(bit(sig), SeqCst);
+    }
 }
 
 pub fn send_self(sig: usize) {
-    if let Some(s) = current() {
-        send(sched::current_id(), &s, sig);
+    if let Some(t) = sched::current_task() {
+        send_thread(&t, sig);
     }
 }
 
-/// Whether a blocking call should give up so a signal can be handled.
+/// Whether a blocking call should give up so a signal can be handled or the thread exit.
 pub fn interrupted() -> bool {
-    current().is_some_and(|s| s.deliverable() != 0)
+    sched::current_task()
+        .is_some_and(|t| t.group.deliverable(&t.sig) != 0 || t.group.must_exit(t.tid))
 }
 
 /// Kills the current process with `sig` after a fault it can't recover from.
 // shortcut: faults always take the default action; handlers for SIGSEGV etc. need the
 // faulting context, which exception entry doesn't save yet.
 pub fn fatal(sig: usize, why: core::fmt::Arguments) -> ! {
-    println!("user: pid {} killed: {why}", sched::current_id());
-    process::exit(sig as i32)
+    println!("user: pid {} killed: {why}", process::current_pid());
+    process::exit_group(sig as i32)
 }
 
 fn terminate(sig: usize) -> ! {
-    if sched::current_id() == 1 {
+    if process::current_pid() == 1 {
         println!("user: pid 1 killed by signal {sig}");
     }
-    process::exit(sig as i32)
+    process::exit_group(sig as i32)
+}
+
+/// Group-wide events every thread obeys on its way back to user mode: a group exit, and a
+/// group stop (it waits until SIGCONT or SIGKILL).
+fn obey_group(task: &Task) {
+    let group = &task.group;
+    // shortcut: waits by yielding; a wait queue would let it sleep.
+    while group.stopped.load(SeqCst) && !group.must_exit(task.tid) {
+        sched::yield_now();
+    }
+    if group.must_exit(task.tid) {
+        process::exit_thread(0); // the status is the group's
+    }
 }
 
 /// Stops the current process until SIGCONT or SIGKILL arrives.
-fn stop(state: &SigState, sig: usize) {
-    let pid = sched::current_id();
+fn stop(task: &Task, sig: usize) {
+    let pid = task.tgid;
+    task.group.stopped.store(true, SeqCst);
     process::set_stopped(pid, Some(sig as i32));
-    // shortcut: polls by yielding; a wait queue would let it sleep.
-    while state.pending.load(Ordering::SeqCst) & (bit(SIGCONT) | bit(SIGKILL)) == 0 {
-        sched::yield_now();
-    }
+    obey_group(task);
     process::set_stopped(pid, None);
 }
 
 /// Applies a pending default action; returns false for signals that need a handler.
-fn apply_default(state: &SigState, sig: usize) -> bool {
-    match state.action(sig).handler {
+fn apply_default(task: &Task, sig: usize) -> bool {
+    match task.group.action(sig).handler {
         SIG_IGN => true,
         SIG_DFL => {
             match default_action(sig) {
                 Default::Terminate => terminate(sig),
-                Default::Stop => stop(state, sig),
+                Default::Stop => stop(task, sig),
                 Default::Ignore | Default::Continue => {}
             }
             true
@@ -239,17 +379,21 @@ fn apply_default(state: &SigState, sig: usize) -> bool {
 /// signal's handler (by redirecting `regs`) or its default action, and restarts or fails
 /// with EINTR a call that a signal interrupted.
 pub fn on_syscall_return(regs: &mut UserRegs, nr: usize) {
-    let Some(state) = current() else { return };
+    let Some(task) = sched::current_task() else {
+        return;
+    };
+    obey_group(&task);
+    let (state, sig_state) = (&task.group, &task.sig);
     let ret = regs.ret().wrapping_neg();
     let interrupted = nr != nr::RT_SIGRETURN && (ret == ERESTARTSYS || ret == ERESTARTNOHAND);
     loop {
-        let ready = state.deliverable();
+        let ready = state.deliverable(sig_state);
         if ready == 0 {
             break;
         }
         let sig = ready.trailing_zeros() as usize + 1;
-        state.pending.fetch_and(!bit(sig), Ordering::SeqCst);
-        if apply_default(&state, sig) {
+        state.take(sig_state, sig);
+        if apply_default(&task, sig) {
             continue;
         }
         let action = state.action(sig);
@@ -263,8 +407,8 @@ pub fn on_syscall_return(regs: &mut UserRegs, nr: usize) {
         if action.flags & SA_RESTORER == 0 {
             terminate(SIGSEGV); // nowhere to return to; libcs always set a restorer
         }
-        let blocked = state.blocked.load(Ordering::SeqCst);
-        let saved = state.suspend_mask.lock().take().unwrap_or(blocked);
+        let blocked = sig_state.blocked.load(SeqCst);
+        let saved = sig_state.suspend_mask.lock().take().unwrap_or(blocked);
         let write = |addr: usize, bytes: &[u8]| syscall::copy_out(addr, bytes).is_ok();
         let ok =
             arch::enter_signal_handler(regs, sig, action.handler, action.restorer, saved, write);
@@ -275,7 +419,7 @@ pub fn on_syscall_return(regs: &mut UserRegs, nr: usize) {
         if action.flags & SA_NODEFER == 0 {
             mask |= bit(sig);
         }
-        state.blocked.store(mask & !UNBLOCKABLE, Ordering::SeqCst);
+        sig_state.blocked.store(mask & !UNBLOCKABLE, SeqCst);
         if action.flags & SA_RESETHAND != 0 {
             state.actions.lock()[sig - 1] = Action::default();
         }
@@ -285,25 +429,28 @@ pub fn on_syscall_return(regs: &mut UserRegs, nr: usize) {
     if interrupted {
         regs.restart(nr);
     }
-    if let Some(mask) = state.suspend_mask.lock().take() {
-        state.blocked.store(mask, Ordering::SeqCst);
+    if let Some(mask) = sig_state.suspend_mask.lock().take() {
+        sig_state.blocked.store(mask, SeqCst);
     }
 }
 
-/// Timer interrupt in user mode: terminates or stops a process whose pending signal
-/// does that by default, even if it never makes a system call.
+/// Timer interrupt in user mode: obeys group events, and terminates or stops a process
+/// whose pending signal does that by default, even if it never makes a system call.
 pub fn on_user_tick() {
-    let Some(state) = current() else { return };
-    let mut ready = state.deliverable();
+    let Some(task) = sched::current_task() else {
+        return;
+    };
+    obey_group(&task);
+    let mut ready = task.group.deliverable(&task.sig);
     while ready != 0 {
         let sig = ready.trailing_zeros() as usize + 1;
         ready &= !bit(sig);
-        let action = state.action(sig);
+        let action = task.group.action(sig);
         let acts = action.handler == SIG_DFL
             && matches!(default_action(sig), Default::Terminate | Default::Stop);
         if acts {
-            state.pending.fetch_and(!bit(sig), Ordering::SeqCst);
-            apply_default(&state, sig);
+            task.group.take(&task.sig, sig);
+            apply_default(&task, sig);
         }
     }
 }
@@ -312,21 +459,22 @@ pub fn on_user_tick() {
 pub fn sigreturn(regs: &mut UserRegs) -> usize {
     let read = |addr: usize, buf: &mut [u8]| {
         syscall::user_bytes(addr, buf.len())
-            .map(|b| buf.copy_from_slice(b))
+            .map(|b| buf.copy_from_slice(&b))
             .is_ok()
     };
     let Some(mask) = arch::return_from_signal_handler(regs, read) else {
         fatal(SIGSEGV, format_args!("bad signal frame"))
     };
-    if let Some(s) = current() {
-        s.blocked.store(mask & !UNBLOCKABLE, Ordering::SeqCst);
+    if let Some(t) = sched::current_task() {
+        t.sig.blocked.store(mask & !UNBLOCKABLE, SeqCst);
     }
     regs.ret()
 }
 
 /// rt_sigaction: installs `new` (if any) for `sig`; returns the previous action.
 pub fn set_action(sig: usize, new: Option<Action>) -> Result<Action, usize> {
-    let state = current().ok_or(EINVAL)?;
+    let task = sched::current_task().ok_or(EINVAL)?;
+    let state = &task.group;
     if !(1..=NSIG).contains(&sig) || (new.is_some() && UNBLOCKABLE & bit(sig) != 0) {
         return Err(EINVAL);
     }
@@ -334,19 +482,22 @@ pub fn set_action(sig: usize, new: Option<Action>) -> Result<Action, usize> {
     if let Some(new) = new {
         state.actions.lock()[sig - 1] = new;
         if state.ignores(sig) {
-            state.pending.fetch_and(!bit(sig), Ordering::SeqCst);
+            state.pending.fetch_and(!bit(sig), SeqCst);
+            for t in state.tasks.lock().iter() {
+                t.sig.pending.fetch_and(!bit(sig), SeqCst);
+            }
         }
     }
     Ok(old)
 }
 
-/// rt_sigprocmask: changes the blocked set; returns the previous one.
+/// rt_sigprocmask: changes the calling thread's blocked set; returns the previous one.
 pub fn set_mask(how: usize, set: Option<u64>) -> Result<u64, usize> {
     const SIG_BLOCK: usize = 0;
     const SIG_UNBLOCK: usize = 1;
     const SIG_SETMASK: usize = 2;
-    let state = current().ok_or(EINVAL)?;
-    let old = state.blocked.load(Ordering::SeqCst);
+    let task = sched::current_task().ok_or(EINVAL)?;
+    let old = task.sig.blocked.load(SeqCst);
     if let Some(set) = set {
         let new = match how {
             SIG_BLOCK => old | set,
@@ -354,27 +505,30 @@ pub fn set_mask(how: usize, set: Option<u64>) -> Result<u64, usize> {
             SIG_SETMASK => set,
             _ => return Err(EINVAL),
         };
-        state.blocked.store(new & !UNBLOCKABLE, Ordering::SeqCst);
+        task.sig.blocked.store(new & !UNBLOCKABLE, SeqCst);
     }
     Ok(old)
 }
 
+/// Signals pending for the calling thread: its own and its process's.
 pub fn pending() -> u64 {
-    current().map_or(0, |s| s.pending.load(Ordering::SeqCst))
+    sched::current_task().map_or(0, |t| {
+        t.group.pending.load(SeqCst) | t.sig.pending.load(SeqCst)
+    })
 }
 
 /// rt_sigsuspend and pause: waits with `mask` blocked (None: the current mask) until a
 /// signal is acted on.
 pub fn suspend(mask: Option<u64>) -> usize {
-    let Some(state) = current() else {
+    let Some(task) = sched::current_task() else {
         return EINVAL;
     };
     if let Some(mask) = mask {
-        let old = state.blocked.swap(mask & !UNBLOCKABLE, Ordering::SeqCst);
-        *state.suspend_mask.lock() = Some(old);
+        let old = task.sig.blocked.swap(mask & !UNBLOCKABLE, SeqCst);
+        *task.sig.suspend_mask.lock() = Some(old);
     }
     // shortcut: polls by yielding; a wait queue would let it sleep.
-    while state.deliverable() == 0 {
+    while !interrupted() {
         sched::yield_now();
     }
     ERESTARTNOHAND

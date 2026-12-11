@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::ProcessMutex as Mutex;
 
 use crate::arch;
-use crate::process::Process;
+use crate::process::{Process, Task};
 use crate::sync::IrqMutex;
 
 // shortcut: stacks come from the heap with no guard page, so an overflow corrupts the heap silently; map stacks with guard pages once there is a kernel virtual allocator.
@@ -35,6 +35,7 @@ struct Thread {
     /// User thread-local storage base (FS on x86_64).
     tls: u64,
     process: Option<Arc<Mutex<Process>>>,
+    task: Option<Arc<Task>>,
     /// User FPU/SSE registers while switched out.
     fpu: Box<arch::FpuState>,
     /// CPU it last ran on.
@@ -95,6 +96,7 @@ pub fn init_cpu() {
         root: 0,
         tls: 0,
         process: None,
+        task: None,
         fpu: Box::default(),
         cpu: i,
         _stack: None,
@@ -113,20 +115,20 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) {
     SCHED.lock().ready.push_back(t);
 }
 
-/// User thread `id` of `process` in address space `root`, starting in user mode with `regs`
-/// and the caller's FPU state (fork).
+/// User thread `task` of `process` in address space `root`, starting in user mode with
+/// `regs` and the caller's FPU state (fork, clone).
 pub fn spawn_user(
-    id: u64,
     regs: &arch::UserRegs,
     root: u64,
     tls: u64,
     process: Arc<Mutex<Process>>,
+    task: Arc<Task>,
 ) {
     let mut fpu = Box::<arch::FpuState>::default();
     arch::save_fpu(&mut fpu);
-    let mut t = new_thread(id, fpu);
+    let mut t = new_thread(task.tid, fpu);
     t.rsp = arch::init_user_thread_stack(t.kstack_top, regs);
-    (t.root, t.tls, t.process) = (root, tls, Some(process));
+    (t.root, t.tls, t.process, t.task) = (root, tls, Some(process), Some(task));
     SCHED.lock().ready.push_back(t);
 }
 
@@ -140,6 +142,7 @@ fn new_thread(id: u64, fpu: Box<arch::FpuState>) -> Box<Thread> {
         root: 0,
         tls: 0,
         process: None,
+        task: None,
         fpu,
         cpu: 0,
         _stack: Some(stack),
@@ -152,6 +155,10 @@ pub fn current_id() -> u64 {
 
 pub fn current_process() -> Option<Arc<Mutex<Process>>> {
     SCHED.lock().current().process.clone()
+}
+
+pub fn current_task() -> Option<Arc<Task>> {
+    SCHED.lock().current().task.clone()
 }
 
 /// Where thread `id` is: the CPU it runs on or last ran on, and whether it is running now.
@@ -169,8 +176,10 @@ pub fn whereabouts(id: u64) -> Option<(usize, bool)> {
 }
 
 /// Makes the current kernel thread a process (with no address space until it execs).
-pub fn become_user(process: Arc<Mutex<Process>>) {
-    SCHED.lock().current().process = Some(process);
+pub fn become_user(process: Arc<Mutex<Process>>, task: Arc<Task>) {
+    let mut s = SCHED.lock();
+    let t = s.current();
+    (t.process, t.task) = (Some(process), Some(task));
 }
 
 /// Switches the current thread to address space `root` (0: none) and returns the old one,

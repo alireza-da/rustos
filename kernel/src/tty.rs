@@ -335,7 +335,7 @@ pub fn ioctl(
         }
         TIOCGSID => int(TTY.lock().sid),
         TIOCSCTTY => {
-            let (pgrp, sid) = process::group(crate::sched::current_id())?;
+            let (pgrp, sid) = process::group(process::current_pid())?;
             let mut tty = TTY.lock();
             (tty.pgrp, tty.sid) = (pgrp, sid);
             Ok(0)
