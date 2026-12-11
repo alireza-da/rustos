@@ -281,6 +281,8 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
         "q35",
         "-m",
         "256M",
+        "-smp",
+        "4",
         // signal=off: ^C goes to the guest, not to QEMU.
         "-chardev",
         "stdio,id=console,signal=off",

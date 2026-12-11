@@ -301,13 +301,14 @@ fn stat(pid: u64, info: &Info) -> String {
     // shortcut: CPU times and fault counts aren't tracked yet, so they read as zero.
     format!(
         "{pid} ({}) {} {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {start} \
-         {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 \
+         {vsize} {rss} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 \
          0 0 0\n",
         comm(info),
         info.state,
         info.ppid,
         info.pgid,
         info.sid,
+        info.cpu,
     )
 }
 

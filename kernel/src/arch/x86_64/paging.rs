@@ -151,6 +151,10 @@ pub fn user_page(root: u64, virt: usize) -> Option<(u64, bool)> {
     }
 }
 
+pub fn kernel_root() -> u64 {
+    *KERNEL_ROOT
+}
+
 pub fn current_root() -> u64 {
     Cr3::read().0.start_address().as_u64()
 }

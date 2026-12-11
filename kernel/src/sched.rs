@@ -1,6 +1,9 @@
-//! Preemptive round-robin scheduler for kernel and user threads (single CPU).
+//! Preemptive round-robin scheduler for kernel and user threads, on every CPU.
 //!
-//! The boot thread becomes the idle thread: it runs only when nothing else is ready.
+//! All CPUs share one ready queue. Each CPU's boot thread becomes its idle thread: it runs
+//! only when nothing else is ready.
+// shortcut: one queue and one lock for all CPUs; give each CPU its own queue (with work
+// stealing) when lock contention shows up beyond a few CPUs.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -25,43 +28,67 @@ struct Thread {
     id: u64,
     /// Saved stack pointer while switched out.
     rsp: usize,
-    /// Kernel stack top, used on entry from user mode. 0 for the idle thread.
+    /// Kernel stack top, used on entry from user mode. 0 for idle threads.
     kstack_top: usize,
-    /// User address space (page table root); 0 for kernel threads, which run in any.
+    /// User address space (page table root); 0 for kernel threads.
     root: u64,
     /// User thread-local storage base (FS on x86_64).
     tls: u64,
     process: Option<Arc<Mutex<Process>>>,
     /// User FPU/SSE registers while switched out.
     fpu: Box<arch::FpuState>,
-    /// `None` for the idle thread, which runs on the bootloader's stack.
+    /// CPU it last ran on.
+    cpu: usize,
+    /// `None` for idle threads, which run on the bootloader's stacks.
     _stack: Option<Box<[MaybeUninit<u8>]>>,
 }
 
-/// Threads are boxed so their address is stable: `switch_context` writes the saved rsp
-/// after the lock is released, when the queues may already have reallocated.
-#[allow(clippy::vec_box)]
-struct Sched {
+/// One CPU's view. Threads are boxed so their address is stable: `switch_context` writes
+/// the saved rsp after the lock is released.
+#[derive(Default)]
+struct Cpu {
     current: Option<Box<Thread>>,
-    ready: VecDeque<Box<Thread>>,
     idle: Option<Box<Thread>>,
-    /// Exited threads; freed on the next switch, once they are no longer on the CPU.
-    dead: Vec<Box<Thread>>,
+    /// The thread just switched away from, and whether it exited. Another CPU must not
+    /// pick it up before its registers are saved, so it joins the ready queue (or is
+    /// freed) only in `finish_switch`, run by the next thread on this CPU.
+    prev: Option<(Box<Thread>, bool)>,
     slice_left: u64,
 }
 
+struct Sched {
+    ready: VecDeque<Box<Thread>>,
+    cpus: Vec<Cpu>,
+}
+
+impl Sched {
+    /// This CPU's state; the lock (interrupts off) keeps the thread on this CPU.
+    fn cpu(&mut self) -> &mut Cpu {
+        &mut self.cpus[arch::cpu_index()]
+    }
+
+    fn current(&mut self) -> &mut Thread {
+        self.cpu()
+            .current
+            .as_mut()
+            .expect("scheduler not initialized")
+    }
+}
+
 static SCHED: IrqMutex<Sched> = IrqMutex::new(Sched {
-    current: None,
     ready: VecDeque::new(),
-    idle: None,
-    dead: Vec::new(),
-    slice_left: TIME_SLICE,
+    cpus: Vec::new(),
 });
 static NEXT_ID: AtomicU64 = AtomicU64::new(IDLE_ID + 1);
 
-/// Turns the calling (boot) thread into the idle thread.
-pub fn init() {
-    SCHED.lock().current = Some(Box::new(Thread {
+/// Turns the calling (boot) thread of this CPU into its idle thread.
+pub fn init_cpu() {
+    let mut s = SCHED.lock();
+    let i = arch::cpu_index();
+    if s.cpus.len() <= i {
+        s.cpus.resize_with(i + 1, Cpu::default);
+    }
+    s.cpus[i].current = Some(Box::new(Thread {
         id: IDLE_ID,
         rsp: 0,
         kstack_top: 0,
@@ -69,6 +96,7 @@ pub fn init() {
         tls: 0,
         process: None,
         fpu: Box::default(),
+        cpu: i,
         _stack: None,
     }));
 }
@@ -113,42 +141,55 @@ fn new_thread(id: u64, fpu: Box<arch::FpuState>) -> Box<Thread> {
         tls: 0,
         process: None,
         fpu,
+        cpu: 0,
         _stack: Some(stack),
     })
 }
 
 pub fn current_id() -> u64 {
-    SCHED.lock().current.as_ref().map_or(IDLE_ID, |t| t.id)
+    SCHED.lock().current().id
 }
 
 pub fn current_process() -> Option<Arc<Mutex<Process>>> {
-    SCHED.lock().current.as_ref()?.process.clone()
+    SCHED.lock().current().process.clone()
+}
+
+/// Where thread `id` is: the CPU it runs on or last ran on, and whether it is running now.
+pub fn whereabouts(id: u64) -> Option<(usize, bool)> {
+    let s = SCHED.lock();
+    let running = s.cpus.iter().flat_map(|c| &c.current);
+    let prev = s.cpus.iter().filter_map(|c| c.prev.as_ref().map(|p| &p.0));
+    let waiting = s.ready.iter().chain(prev);
+    let mut found = running
+        .map(|t| (t, true))
+        .chain(waiting.map(|t| (t, false)));
+    found
+        .find(|(t, _)| t.id == id && id != IDLE_ID)
+        .map(|(t, running)| (t.cpu, running))
 }
 
 /// Makes the current kernel thread a process (with no address space until it execs).
 pub fn become_user(process: Arc<Mutex<Process>>) {
-    let mut s = SCHED.lock();
-    let t = s.current.as_mut().expect("scheduler not initialized");
-    t.process = Some(process);
+    SCHED.lock().current().process = Some(process);
 }
 
 /// Switches the current thread to address space `root` (0: none) and returns the old one,
 /// which the caller frees.
 pub fn replace_root(root: u64) -> u64 {
     let mut s = SCHED.lock();
-    let t = s.current.as_mut().expect("scheduler not initialized");
+    let t = s.current();
     let old = core::mem::replace(&mut t.root, root);
     arch::activate(t.kstack_top, t.root, t.tls);
     old
 }
 
 pub fn tls() -> u64 {
-    SCHED.lock().current.as_ref().map_or(0, |t| t.tls)
+    SCHED.lock().current().tls
 }
 
 pub fn set_tls(tls: u64) {
     let mut s = SCHED.lock();
-    let t = s.current.as_mut().expect("scheduler not initialized");
+    let t = s.current();
     t.tls = tls;
     arch::activate(t.kstack_top, t.root, t.tls);
 }
@@ -166,19 +207,22 @@ pub fn exit() -> ! {
 pub fn tick() {
     let switch = {
         let mut s = SCHED.lock();
-        let Some(cur) = &s.current else { return };
+        let cpu = s.cpu();
+        let Some(cur) = &cpu.current else { return };
         let idle = cur.id == IDLE_ID;
-        s.slice_left = s.slice_left.saturating_sub(1);
+        cpu.slice_left = cpu.slice_left.saturating_sub(1);
         // Idle gives way at the first tick after work arrives.
-        idle || s.slice_left == 0
+        idle || cpu.slice_left == 0
     };
     if switch {
         reschedule(false);
     }
 }
 
-/// Entry point of every new thread; `switch_context` returns into it via the arch trampoline.
+/// Entry point of every new kernel thread; `switch_context` returns into it via the arch
+/// trampoline.
 pub(crate) extern "C" fn thread_start(arg: usize) -> ! {
+    finish_switch();
     // A new thread is first entered from inside `reschedule`, where interrupts are off.
     arch::irq_restore(true);
     let f = unsafe { Box::from_raw(arg as *mut Box<dyn FnOnce() + Send>) };
@@ -190,33 +234,50 @@ fn reschedule(exiting: bool) {
     // Interrupts stay off from here until this thread is switched back in.
     let irqs = arch::irq_save();
     let mut s = SCHED.lock();
-    s.dead.clear();
-    s.slice_left = TIME_SLICE;
     let next = match s.ready.pop_front() {
         Some(t) => t,
-        None if exiting => s.idle.take().expect("idle thread missing"),
+        None if exiting => s.cpu().idle.take().expect("idle thread missing"),
         None => {
+            s.cpu().slice_left = TIME_SLICE;
             drop(s);
             arch::irq_restore(irqs);
             return; // nothing else to run
         }
     };
-    let (new_rsp, kstack_top, root, tls) = (next.rsp, next.kstack_top, next.root, next.tls);
-    let mut old = s.current.replace(next).expect("scheduler not initialized");
+    let index = arch::cpu_index();
+    let cpu = s.cpu();
+    cpu.slice_left = TIME_SLICE;
+    let mut old = cpu.current.replace(next).unwrap();
+    let new = cpu.current.as_mut().unwrap();
+    new.cpu = index;
+    let (new_rsp, kstack_top, root, tls) = (new.rsp, new.kstack_top, new.root, new.tls);
     arch::save_fpu(&mut old.fpu);
-    arch::restore_fpu(&s.current.as_ref().unwrap().fpu);
-    // Park the old thread first, then point at its final home so the saved rsp lands there.
-    let old_rsp: *mut usize = if exiting {
-        s.dead.push(old);
-        &mut s.dead.last_mut().unwrap().rsp
-    } else if old.id == IDLE_ID {
-        &mut s.idle.insert(old).rsp
-    } else {
-        s.ready.push_back(old);
-        &mut s.ready.back_mut().unwrap().rsp
-    };
+    arch::restore_fpu(&new.fpu);
+    let old_rsp: *mut usize = &mut old.rsp;
+    cpu.prev = Some((old, exiting));
     drop(s);
     arch::activate(kstack_top, root, tls);
     unsafe { arch::switch_context(old_rsp, new_rsp) };
+    finish_switch();
     arch::irq_restore(irqs);
+}
+
+/// Completes a switch on this CPU (interrupts off): the thread switched away from is saved
+/// now, so it can be queued again, or freed if it exited.
+pub(crate) extern "C" fn finish_switch() {
+    let mut s = SCHED.lock();
+    let Some((t, exited)) = s.cpu().prev.take() else {
+        return;
+    };
+    let dead = if exited {
+        Some(t) // its stack is no longer in use: we are on the next thread's
+    } else if t.id == IDLE_ID {
+        s.cpu().idle = Some(t);
+        None
+    } else {
+        s.ready.push_back(t);
+        None
+    };
+    drop(s);
+    drop(dead);
 }

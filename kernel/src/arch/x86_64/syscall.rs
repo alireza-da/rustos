@@ -5,8 +5,9 @@ use core::arch::naked_asm;
 use x86_64::VirtAddr;
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
+use x86_64::structures::gdt::SegmentSelector;
 
-use super::gdt;
+use super::{cpu, gdt};
 
 /// Linux x86_64 syscall numbers (arch/x86/entry/syscalls/syscall_64.tbl).
 pub mod nr {
@@ -33,6 +34,7 @@ pub mod nr {
     pub const WRITEV: usize = 20;
     pub const ACCESS: usize = 21;
     pub const PIPE: usize = 22;
+    pub const SCHED_YIELD: usize = 24;
     pub const DUP: usize = 32;
     pub const DUP2: usize = 33;
     pub const PAUSE: usize = 34;
@@ -95,6 +97,8 @@ pub mod nr {
     pub const GETTID: usize = 186;
     pub const TKILL: usize = 200;
     pub const TIME: usize = 201;
+    pub const SCHED_SETAFFINITY: usize = 203;
+    pub const SCHED_GETAFFINITY: usize = 204;
     pub const GETDENTS64: usize = 217;
     pub const SET_TID_ADDRESS: usize = 218;
     pub const FADVISE64: usize = 221;
@@ -119,17 +123,13 @@ pub mod nr {
     pub const PIPE2: usize = 293;
     pub const PRLIMIT64: usize = 302;
     pub const SYNCFS: usize = 306;
+    pub const GETCPU: usize = 309;
     pub const RENAMEAT2: usize = 316;
     pub const GETRANDOM: usize = 318;
     pub const STATX: usize = 332;
     pub const RSEQ: usize = 334;
     pub const FACCESSAT2: usize = 439;
 }
-
-// Scratch used before the entry code reaches the kernel stack (interrupts are masked then).
-// shortcut: single CPU; move these to a per-CPU area reached with swapgs for SMP.
-pub(super) static mut KERNEL_RSP: usize = 0;
-static mut USER_RSP: usize = 0;
 
 /// User registers saved by `entry`, in push order reversed.
 #[repr(C)]
@@ -154,8 +154,11 @@ pub struct UserRegs {
 }
 
 pub fn init() {
-    let s = &gdt::GDT.1;
-    Star::write(s.user_code, s.user_data, s.kernel_code, s.kernel_data)
+    let (user_code, user_data) = (
+        SegmentSelector(gdt::USER_CODE),
+        SegmentSelector(gdt::USER_DATA),
+    );
+    Star::write(user_code, user_data, gdt::KERNEL_CODE, gdt::KERNEL_DATA)
         .expect("GDT order breaks SYSRET");
     LStar::write(VirtAddr::new(entry as *const () as u64));
     // Entered with interrupts off, so the stack switch below can't be interrupted.
@@ -171,9 +174,11 @@ pub fn init() {
 #[unsafe(naked)]
 unsafe extern "C" fn entry() {
     naked_asm!(
-        "mov [rip + {user_rsp}], rsp",
-        "mov rsp, [rip + {kernel_rsp}]",
-        "push qword ptr [rip + {user_rsp}]",
+        // Interrupts are off (SFMASK) until the handler turns them on, on the kernel stack.
+        "swapgs",
+        "mov gs:[{user_rsp}], rsp",
+        "mov rsp, gs:[{kernel_rsp}]",
+        "push qword ptr gs:[{user_rsp}]",
         "push rcx", // user rip
         "push r11", // user rflags
         "push rax", "push rdi", "push rsi", "push rdx", "push r10", "push r8", "push r9",
@@ -181,8 +186,8 @@ unsafe extern "C" fn entry() {
         "mov rdi, rsp",
         "call {handler}",
         "jmp {restore}",
-        user_rsp = sym USER_RSP,
-        kernel_rsp = sym KERNEL_RSP,
+        user_rsp = const cpu::USER_RSP,
+        kernel_rsp = const cpu::KERNEL_RSP,
         handler = sym handler,
         restore = sym restore,
     )
@@ -194,7 +199,7 @@ pub(super) unsafe extern "C" fn restore() -> ! {
     naked_asm!(
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx", "pop r9", "pop r8",
         "pop r10", "pop rdx", "pop rsi", "pop rdi", "pop rax", "pop r11", "pop rcx", "pop rsp",
-        "sysretq",
+        "swapgs", "sysretq",
     )
 }
 
@@ -249,6 +254,7 @@ pub unsafe extern "C" fn enter_user(entry: usize, sp: usize) -> ! {
         "xor esi, esi", "xor edi, edi", "xor ebp, ebp",
         "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",
         "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
+        "swapgs",
         "iretq",
         udata = const gdt::USER_DATA,
         ucode = const gdt::USER_CODE,
