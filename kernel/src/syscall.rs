@@ -180,6 +180,7 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::UMASK => vfs::set_umask(a[0]),
         nr::UNAME => uname(a[0]),
         nr::SYSINFO => sysinfo(a[0]),
+        nr::REBOOT => reboot(a[0], a[1], a[2]),
         nr::GETRLIMIT => rlimit(a[0], a[1]),
         nr::PRLIMIT64 => rlimit(a[1], a[3]),
         nr::CLOCK_GETTIME => clock_gettime(a[0], a[1]),
@@ -795,6 +796,31 @@ fn uname(buf: usize) -> Result {
         u[i * 65..i * 65 + f.len()].copy_from_slice(f.as_bytes());
     }
     copy_out(buf, &u)
+}
+
+/// reboot(2): power off, restart or halt the machine. Callers sync first (we have no disks).
+fn reboot(magic1: usize, magic2: usize, cmd: usize) -> Result {
+    const MAGIC1: u32 = 0xfee1_dead;
+    const MAGIC2: [u32; 4] = [0x2812_1969, 0x0512_1996, 0x1604_1998, 0x2011_2000];
+    if magic1 as u32 != MAGIC1 || !MAGIC2.contains(&(magic2 as u32)) {
+        return Err(EINVAL);
+    }
+    match cmd as u32 {
+        0x4321_FEDC => {
+            println!("reboot: Power down");
+            arch::poweroff()
+        }
+        0x0123_4567 => {
+            println!("reboot: Restarting system");
+            arch::reboot()
+        }
+        0xCDEF_0123 => {
+            println!("reboot: System halted");
+            arch::halt()
+        }
+        0x89AB_CDEF | 0 => Ok(0), // Ctrl-Alt-Del on/off: there is no such key on a serial line
+        _ => Err(EINVAL),
+    }
 }
 
 fn sysinfo(buf: usize) -> Result {

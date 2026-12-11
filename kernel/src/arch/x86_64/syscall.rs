@@ -91,6 +91,7 @@ pub mod nr {
     pub const SYNC: usize = 162;
     pub const MOUNT: usize = 165;
     pub const UMOUNT2: usize = 166;
+    pub const REBOOT: usize = 169;
     pub const GETTID: usize = 186;
     pub const TKILL: usize = 200;
     pub const TIME: usize = 201;
