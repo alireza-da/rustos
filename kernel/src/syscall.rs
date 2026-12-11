@@ -12,6 +12,7 @@ use crate::arch::{self, Prot, UserRegs, nr};
 use crate::file::{Fd, O_NONBLOCK, OpenFile, Target};
 use crate::fs::{self, Kind, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::process::{self, MAX_FDS, MMAP_BASE, MMAP_END, PAGE, Process, page_up};
+use crate::sync::ProcessMutex;
 use crate::{mm, sched, signal};
 
 mod vfs;
@@ -281,7 +282,7 @@ fn pid() -> usize {
     sched::current_id() as usize
 }
 
-fn current() -> core::result::Result<Arc<spin::Mutex<Process>>, usize> {
+fn current() -> core::result::Result<Arc<ProcessMutex<Process>>, usize> {
     sched::current_process().ok_or(EINVAL)
 }
 
@@ -738,7 +739,7 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
     let parent = current()?;
     let root = arch::fork_address_space(arch::current_root()).ok_or(ENOMEM)?;
     let id = sched::alloc_id();
-    let child = Arc::new(spin::Mutex::new(parent.lock().fork(root)));
+    let child = Arc::new(ProcessMutex::new(parent.lock().fork(root)));
     let mut regs = regs.clone();
     regs.set_return(0);
     if sp != 0 {

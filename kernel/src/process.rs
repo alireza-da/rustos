@@ -7,7 +7,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use spin::Mutex;
+use crate::sync::ProcessMutex as Mutex;
 
 use crate::arch::Prot;
 use crate::elf::{self, PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
