@@ -31,6 +31,7 @@ mod fs;
 mod futex;
 mod heap;
 mod mm;
+mod net;
 mod pci;
 mod process;
 mod procfs;

@@ -38,6 +38,7 @@ pub const POLLHUP: u32 = 0x10;
 pub const POLLNVAL: u32 = 0x20;
 pub const POLLRDNORM: u32 = 0x40;
 pub const POLLWRNORM: u32 = 0x100;
+pub const POLLRDHUP: u32 = 0x2000;
 
 /// A file that isn't a filesystem node or a pipe.
 pub trait Stream: Send + Sync {
@@ -55,6 +56,9 @@ pub trait Stream: Send + Sync {
     /// What /proc/<pid>/fd shows.
     fn describe(&self) -> String;
     fn as_any(&self) -> &dyn core::any::Any;
+    fn socket(&self) -> Option<&dyn crate::net::Socket> {
+        None
+    }
 }
 
 pub struct OpenFile {

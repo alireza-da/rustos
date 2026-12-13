@@ -25,7 +25,7 @@ const O_CLOEXEC: usize = 0o2000000;
 const O_RDWR: u32 = 2;
 
 /// Puts a new event file in the fd table.
-fn install(stream: Arc<dyn Stream>, flags: usize) -> Result {
+pub(super) fn install(stream: Arc<dyn Stream>, flags: usize) -> Result {
     let file = OpenFile::new(
         Target::Stream(stream),
         String::new(),

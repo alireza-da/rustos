@@ -34,6 +34,8 @@ fn main() {
     memory();
     #[cfg(target_arch = "x86_64")]
     events(); // before threads(), which leaves a thread running that would take SIGUSR1
+    #[cfg(target_arch = "x86_64")]
+    unix_sockets();
     threads();
     println!("hello from Linux userspace: args={args:?}");
 }
@@ -238,6 +240,132 @@ fn events() {
         syscall3(3, f, 0, 0);
     }
     println!("hello: poll, select, epoll, eventfd, timerfd and signalfd wait and wake");
+}
+
+/// AF_UNIX: stream sockets by path, datagrams, seqpacket boundaries, peer credentials and
+/// passing an open pipe to another socket.
+#[cfg(target_arch = "x86_64")]
+fn unix_sockets() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+
+    // A listener on a path; a client thread connects and talks.
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("hello-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    let p = path.clone();
+    let client = thread::spawn(move || {
+        let mut s = UnixStream::connect(&p).unwrap();
+        s.write_all(b"ping").unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        s.read_to_string(&mut reply).unwrap();
+        reply
+    });
+    let (mut conn, _) = listener.accept().unwrap();
+    assert_eq!(
+        conn.local_addr().unwrap().as_pathname(),
+        Some(path.as_path())
+    );
+    let mut got = String::new();
+    conn.read_to_string(&mut got).unwrap(); // ends when the client shuts down writing
+    assert_eq!(got, "ping");
+    conn.write_all(b"pong").unwrap();
+    drop(conn);
+    assert_eq!(client.join().unwrap(), "pong");
+    assert!(UnixStream::connect(dir.join("no-such.sock")).is_err());
+    drop(listener);
+    std::fs::remove_file(&path).unwrap();
+
+    // Datagrams carry the sender's address; seqpacket keeps message boundaries.
+    let (a_path, b_path) = (path.with_extension("a"), path.with_extension("b"));
+    let a = UnixDatagram::bind(&a_path).unwrap();
+    let b = UnixDatagram::bind(&b_path).unwrap();
+    a.send_to(b"one", &b_path).unwrap();
+    a.send_to(b"two", &b_path).unwrap();
+    let mut buf = [0u8; 16];
+    let (n, from) = b.recv_from(&mut buf).unwrap();
+    assert_eq!(
+        (&buf[..n], from.as_pathname()),
+        (&b"one"[..], Some(a_path.as_path()))
+    );
+    assert_eq!(b.recv(&mut buf).unwrap(), 3);
+    std::fs::remove_file(&a_path).unwrap();
+    std::fs::remove_file(&b_path).unwrap();
+    let mut sv = [0i32; 2];
+    const AF_UNIX: usize = 1;
+    const SOCK_SEQPACKET: usize = 5;
+    assert_eq!(
+        syscall6(
+            53,
+            AF_UNIX,
+            SOCK_SEQPACKET,
+            0,
+            sv.as_mut_ptr() as usize,
+            0,
+            0
+        ),
+        0
+    );
+    let (x, y) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+    let (mut x, mut y) = (UnixStream::from(x), UnixStream::from(y));
+    x.write_all(b"ab").unwrap();
+    x.write_all(b"cd").unwrap();
+    assert_eq!(y.read(&mut buf).unwrap(), 2, "one message per read");
+
+    // SO_PEERCRED: the peer of a socketpair is this process.
+    let mut cred = [0u32; 3];
+    let mut len = 12u32;
+    let r = syscall6(
+        55,
+        x.as_raw_fd() as usize,
+        1,
+        17,
+        cred.as_mut_ptr() as usize,
+        &raw mut len as usize,
+        0,
+    );
+    assert_eq!((r, cred[0]), (0, std::process::id()), "SO_PEERCRED");
+
+    // SCM_RIGHTS: send a pipe's read end, close it here, read the pipe through the copy.
+    let (s1, s2) = UnixStream::pair().unwrap();
+    let (r, mut w) = std::io::pipe().unwrap();
+    let mut cmsg = [0u64; 3]; // cmsghdr (len, level, type) + one fd
+    cmsg[0] = 20;
+    cmsg[1] = 1 | 1 << 32; // SOL_SOCKET, SCM_RIGHTS
+    cmsg[2] = r.as_raw_fd() as u64;
+    let data = *b"f";
+    let iov = [data.as_ptr() as usize, 1];
+    let mut msg = [0usize; 7]; // struct msghdr
+    (msg[2], msg[3], msg[4], msg[5]) = (iov.as_ptr() as usize, 1, cmsg.as_ptr() as usize, 24);
+    assert_eq!(
+        syscall3(46, s1.as_raw_fd() as usize, msg.as_ptr() as usize, 0),
+        1,
+        "sendmsg"
+    );
+    drop(r);
+    let mut byte = [0u8; 1];
+    let mut cmsg = [0u64; 3];
+    let iov = [byte.as_mut_ptr() as usize, 1];
+    let mut msg = [0usize; 7];
+    (msg[2], msg[3], msg[4], msg[5]) = (iov.as_ptr() as usize, 1, cmsg.as_mut_ptr() as usize, 24);
+    assert_eq!(
+        syscall3(47, s2.as_raw_fd() as usize, msg.as_mut_ptr() as usize, 0),
+        1,
+        "recvmsg"
+    );
+    assert_eq!((byte[0], cmsg[0], cmsg[1]), (b'f', 20, 1 | 1 << 32));
+    let mut passed = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(cmsg[2] as i32) });
+    w.write_all(b"through").unwrap();
+    drop(w);
+    let mut s = String::new();
+    passed.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "through");
+    println!("hello: unix sockets: stream, datagram, seqpacket, peer credentials, fd passing");
 }
 
 fn cpu() -> usize {

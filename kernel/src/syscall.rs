@@ -18,6 +18,7 @@ use crate::vm::{Area, FileData, Mm, Source};
 use crate::{mm, sched, signal};
 
 mod event;
+mod socket;
 mod vfs;
 
 /// errno values (include/uapi/asm-generic/errno-base.h and errno.h).
@@ -56,6 +57,18 @@ pub mod errno {
     pub const ENOSYS: usize = 38;
     pub const ENOTEMPTY: usize = 39;
     pub const ELOOP: usize = 40;
+    pub const ENOTSOCK: usize = 88;
+    pub const EMSGSIZE: usize = 90;
+    pub const EPROTOTYPE: usize = 91;
+    pub const ENOPROTOOPT: usize = 92;
+    pub const EPROTONOSUPPORT: usize = 93;
+    pub const ESOCKTNOSUPPORT: usize = 94;
+    pub const EOPNOTSUPP: usize = 95;
+    pub const EAFNOSUPPORT: usize = 97;
+    pub const EADDRINUSE: usize = 98;
+    pub const EISCONN: usize = 106;
+    pub const ENOTCONN: usize = 107;
+    pub const ECONNREFUSED: usize = 111;
     pub const ETIMEDOUT: usize = 110;
     /// The filesystem is corrupted (Linux's EFSCORRUPTED).
     pub const EUCLEAN: usize = 117;
@@ -174,6 +187,22 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::EPOLL_PWAIT => event::sigmask(a[4], a[5])
             .and_then(|m| event::epoll_wait(a[0], a[1], a[2], event::ms_deadline(a[3]), m)),
         nr::EPOLL_PWAIT2 => event::epoll_pwait2(a[0], a[1], a[2], a[3], a[4], a[5]),
+        nr::SOCKET => socket::socket(a[0], a[1], a[2]),
+        nr::SOCKETPAIR => socket::socketpair(a[0], a[1], a[2], a[3]),
+        nr::BIND => socket::bind(a[0], a[1], a[2]),
+        nr::CONNECT => socket::connect(a[0], a[1], a[2]),
+        nr::LISTEN => socket::listen(a[0], a[1]),
+        nr::ACCEPT => socket::accept4(a[0], a[1], a[2], 0),
+        nr::ACCEPT4 => socket::accept4(a[0], a[1], a[2], a[3]),
+        nr::GETSOCKNAME => socket::getsockname(a[0], a[1], a[2]),
+        nr::GETPEERNAME => socket::getpeername(a[0], a[1], a[2]),
+        nr::SHUTDOWN => socket::shutdown(a[0], a[1]),
+        nr::SETSOCKOPT => socket::setsockopt(a[0], a[1], a[2], a[3], a[4]),
+        nr::GETSOCKOPT => socket::getsockopt(a[0], a[1], a[2], a[3], a[4]),
+        nr::SENDTO => socket::sendto(a[0], a[1], a[2], a[3], a[4], a[5]),
+        nr::RECVFROM => socket::recvfrom(a[0], a[1], a[2], a[3], a[4], a[5]),
+        nr::SENDMSG => socket::sendmsg(a[0], a[1], a[2]),
+        nr::RECVMSG => socket::recvmsg(a[0], a[1], a[2]),
         nr::EVENTFD => event::eventfd(a[0], 0),
         nr::EVENTFD2 => event::eventfd(a[0], a[1]),
         nr::TIMERFD_CREATE => event::timerfd_create(a[0], a[1]),
@@ -545,7 +574,18 @@ fn base_dir(dirfd: usize, path: &str) -> Res<String> {
 }
 
 fn ioctl(fd: usize, cmd: usize, arg: usize) -> Result {
+    const FIONBIO: usize = 0x5421;
     let file = current()?.lock().file(fd)?;
+    if cmd == FIONBIO {
+        let on = u32::from_le_bytes(user_bytes(arg, 4)?.try_into().unwrap()) != 0;
+        let mut flags = file.flags.lock();
+        *flags = if on {
+            *flags | O_NONBLOCK
+        } else {
+            *flags & !O_NONBLOCK
+        };
+        return Ok(0);
+    }
     match file.inode().map(|n| &n.kind) {
         Some(Kind::Device(crate::fs::Device::Console)) => crate::tty::ioctl(
             cmd,
