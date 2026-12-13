@@ -8,9 +8,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /tmp
 /bin/hello one two
-# shortcut: one malloc arena, as each extra one reserves 64 MiB and mmap allocates every page
-# up front; drop the tunable with demand paging.
-GLIBC_TUNABLES=glibc.malloc.arena_max=1 /bin/hello-glibc
+/bin/hello-glibc
 test "$(echo hello | tr a-z A-Z)" = HELLO
 echo "init: $(ls /bin | wc -l) programs in /bin"
 test "$(uname -s)" = Linux

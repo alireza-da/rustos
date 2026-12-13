@@ -13,18 +13,20 @@ use crate::sync::ProcessMutex as Mutex;
 use crate::arch::Prot;
 use crate::elf::{self, PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
 use crate::file::{Fd, OpenFile};
+use crate::fs::Bytes;
 use crate::fs::{self, S_IFMT, S_IFREG};
 use crate::signal::{self, SIGCHLD, SigState, ThreadSig};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{
     E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOEXEC, ENOMEM, EPERM, ERESTARTSYS, ESRCH,
 };
+use crate::vm::{Area, FileData, Mm};
 use crate::{arch, mm, sched};
 
 pub const PAGE: usize = mm::PAGE_SIZE as usize;
 pub const STACK_TOP: usize = 0x0000_7fff_ffff_f000;
-// shortcut: stack is mapped up front and cannot grow; add demand paging for stack growth.
-const STACK_SIZE: usize = 256 * 1024;
+/// The main thread's stack: RLIMIT_STACK's default, reserved whole and filled in on touch.
+const STACK_SIZE: usize = 8 << 20;
 /// Where static-pie executables are loaded (Linux's ELF_ET_DYN_BASE).
 const PIE_BASE: usize = 0x5555_5555_4000;
 pub const MMAP_BASE: usize = 0x7000_0000_0000;
@@ -91,9 +93,6 @@ pub fn current_pid() -> u64 {
 pub const MAX_FDS: usize = 1024;
 
 pub struct Process {
-    pub brk_start: usize,
-    pub brk: usize,
-    pub mmap_next: usize,
     pub fds: Vec<Option<Fd>>,
     /// Absolute, normalized working directory.
     pub cwd: String,
@@ -103,8 +102,8 @@ pub struct Process {
     pub comm: String,
     /// Arguments it was started with (/proc/self/cmdline).
     pub args: Vec<String>,
-    /// Address space (page table root).
-    pub root: u64,
+    /// Memory (also held by each thread); none before the first exec and after exit.
+    pub mm: Option<Arc<Mm>>,
     pub umask: u32,
     pub signals: Arc<SigState>,
 }
@@ -130,16 +129,12 @@ impl Process {
         self.fds[n] = fd;
     }
 
-    /// The child's copy at fork, in address space `root`: same open files, directory and
-    /// memory layout.
-    pub fn fork(&self, root: u64) -> Process {
+    /// The child's copy at fork, with memory `mm`: same open files and directory.
+    pub fn fork(&self, mm: Arc<Mm>) -> Process {
         Process {
             args: self.args.clone(),
-            root,
+            mm: Some(mm),
             umask: self.umask,
-            brk_start: self.brk_start,
-            brk: self.brk,
-            mmap_next: self.mmap_next,
             fds: self.fds.clone(),
             cwd: self.cwd.clone(),
             exe: self.exe.clone(),
@@ -365,15 +360,12 @@ pub fn start_init(path: &str, env: &[&str]) -> usize {
         cloexec: false,
     };
     let process = Arc::new(Mutex::new(Process {
-        brk_start: 0,
-        brk: 0,
-        mmap_next: MMAP_BASE,
         fds: vec![Some(console.clone()), Some(console.clone()), Some(console)],
         cwd: "/".into(),
         exe: String::new(),
         comm: String::new(),
         args: Vec::new(),
-        root: 0,
+        mm: None,
         umask: 0o022,
         signals: SigState::new(),
     }));
@@ -470,8 +462,8 @@ pub fn exit_thread(status: i32) -> ! {
     if tid_word != 0 && crate::syscall::copy_out(tid_word, &0u32.to_le_bytes()).is_ok() {
         crate::futex::wake(arch::current_root(), tid_word, 1, u32::MAX);
     }
-    // Off the address space first: the last thread frees it.
-    let root = sched::replace_root(0);
+    // Off the address space first: the last reference frees it.
+    drop(sched::replace_mm(None));
     if !task.group.remove_task(task.tid) {
         drop(task);
         sched::exit();
@@ -480,9 +472,10 @@ pub fn exit_thread(status: i32) -> ! {
     let pid = task.tgid;
     drop(task);
     if let Some(p) = sched::current_process() {
-        p.lock().fds.clear();
+        let mut p = p.lock();
+        p.fds.clear();
+        p.mm = None;
     }
-    arch::free_address_space(root);
     {
         let mut table = TABLE.lock();
         for e in table.values_mut().filter(|e| e.ppid == pid) {
@@ -508,58 +501,6 @@ pub fn exit_thread(status: i32) -> ! {
 
 pub fn page_up(x: usize) -> usize {
     x.next_multiple_of(PAGE)
-}
-
-/// Maps `[vaddr, vaddr + len)` in `root`, reusing pages already mapped there and
-/// zero-filling new ones, then copies `data` (at most `len` bytes) to `vaddr`.
-pub fn map(
-    root: u64,
-    vaddr: usize,
-    len: usize,
-    data: &[u8],
-    prot: Prot,
-) -> Result<(), &'static str> {
-    let end = vaddr
-        .checked_add(len)
-        .filter(|&e| e <= arch::USER_END)
-        .ok_or("address outside user space")?;
-    let mut page = vaddr & !(PAGE - 1);
-    while page < end {
-        let phys = match arch::mapped_page(root, page) {
-            Some(phys) => phys,
-            None => {
-                let frame = mm::alloc_frame().ok_or("out of memory")?;
-                unsafe { core::ptr::write_bytes(mm::phys_to_virt(frame) as *mut u8, 0, PAGE) };
-                if let Err(e) = arch::map_user(root, page, frame, prot) {
-                    unsafe { mm::free_frame(frame) };
-                    return Err(e);
-                }
-                frame
-            }
-        };
-        let (lo, hi) = (page.max(vaddr), (page + PAGE).min(vaddr + data.len()));
-        if lo < hi {
-            let dst = (mm::phys_to_virt(phys) as usize + (lo - page)) as *mut u8;
-            unsafe { core::ptr::copy_nonoverlapping(data[lo - vaddr..].as_ptr(), dst, hi - lo) };
-        }
-        page += PAGE;
-    }
-    Ok(())
-}
-
-/// Unmaps `[start, start + len)` in `root` and frees its pages; unmapped holes are fine.
-/// The caller holds the process lock, which guards page table edits.
-pub fn unmap(root: u64, start: usize, len: usize) {
-    let frames: Vec<u64> = (start..start.saturating_add(len))
-        .step_by(PAGE)
-        .filter_map(|page| arch::unmap_user(root, page))
-        .collect();
-    if !frames.is_empty() {
-        arch::flush_tlb(root); // another thread's CPU may still reach the frames
-    }
-    for frame in frames {
-        unsafe { mm::free_frame(frame) };
-    }
 }
 
 /// Replaces the current process's program with the one at `path`, like execve(): ELF
@@ -602,20 +543,19 @@ fn prepare_exec(
             path = args[0].clone();
             continue;
         }
-        let img = load(&data, &path, &args, &env)?;
+        let img = load(data, &path, &args, &env)?;
         // Point of no return: the old program is gone from here on, with its other threads.
         // shortcut: the calling thread keeps its id; Linux gives it the process id.
         if !task.group.kill_other_threads(task.tid) {
-            arch::free_address_space(img.root);
+            drop(img);
             exit_thread(0); // another thread is ending the process
         }
-        arch::free_address_space(sched::replace_root(img.root));
+        let old = sched::replace_mm(Some(img.mm.clone()));
         sched::set_tls(0);
         let mut p = p.lock();
-        (p.brk_start, p.brk, p.mmap_next) = (img.brk, img.brk, img.mmap_next);
         p.exe = real;
         p.comm = comm;
-        p.root = img.root;
+        let old = (old, p.mm.replace(img.mm)); // freed after the lock is dropped
         p.args = args;
         p.signals.exec(&task);
         for fd in p.fds.iter_mut() {
@@ -623,6 +563,8 @@ fn prepare_exec(
                 *fd = None;
             }
         }
+        drop(p);
+        drop(old);
         arch::restore_fpu(&arch::FpuState::default());
         return Ok((img.entry, img.sp));
     }
@@ -652,34 +594,17 @@ fn shebang(line: &[u8], path: String, args: Vec<String>) -> Result<Vec<String>, 
 }
 
 struct Image {
-    root: u64,
+    mm: Arc<Mm>,
     entry: usize,
     sp: usize,
-    brk: usize,
-    mmap_next: usize,
 }
 
 /// Builds a new address space holding the ELF `image` and its initial stack.
-fn load(image: &[u8], path: &str, args: &[String], env: &[String]) -> Result<Image, usize> {
-    let elf = elf::parse(image).map_err(|_| ENOEXEC)?;
-    let root = arch::new_address_space().ok_or(ENOMEM)?;
-    let img = build(&elf, image, root, path, args, env);
-    if img.is_err() {
-        arch::free_address_space(root);
-    }
-    img
-}
-
-fn build(
-    elf: &elf::Elf,
-    image: &[u8],
-    root: u64,
-    path: &str,
-    args: &[String],
-    env: &[String],
-) -> Result<Image, usize> {
+fn load(image: Bytes, path: &str, args: &[String], env: &[String]) -> Result<Image, usize> {
+    let elf = elf::parse(&image).map_err(|_| ENOEXEC)?;
+    let mm = Mm::new().ok_or(ENOMEM)?;
     let base = if elf.pie { PIE_BASE } else { 0 };
-    let end = load_segments(elf, image, root, base, MMAP_BASE)?;
+    let end = load_segments(&elf, &image, &mm, base, MMAP_BASE)?;
     // Program headers: PT_PHDR, else wherever the segment holding them was loaded.
     let phdr_addr = elf
         .phdrs
@@ -705,7 +630,7 @@ fn build(
             if !ld.pie || ld.phdrs.iter().any(|p| p.kind == PT_INTERP) {
                 return Err(ENOEXEC);
             }
-            let ld_end = load_segments(&ld, &ld_image, root, INTERP_BASE, MMAP_END)?;
+            let ld_end = load_segments(&ld, &ld_image, &mm, INTERP_BASE, MMAP_END)?;
             (INTERP_BASE + ld.entry, INTERP_BASE, page_up(ld_end))
         }
         None => (base + elf.entry, 0, MMAP_BASE),
@@ -762,28 +687,37 @@ fn build(
     stack.extend(words.iter().flat_map(|w| w.to_le_bytes()));
     stack.resize(strings_base - sp, 0);
     stack.extend_from_slice(&strings);
-    map(root, STACK_TOP - STACK_SIZE, STACK_SIZE, &[], RW).map_err(|_| ENOMEM)?;
-    map(root, sp, stack.len(), &stack, RW).map_err(|_| ENOMEM)?;
-
-    Ok(Image {
-        root,
-        entry,
-        sp,
-        brk: page_up(end),
-        mmap_next,
-    })
+    {
+        let mut vm = mm.vm.lock();
+        let area = Area {
+            end: STACK_TOP,
+            prot: RW,
+            shared: false,
+            file: None,
+        };
+        vm.insert(STACK_TOP - STACK_SIZE, area);
+        (vm.brk_start, vm.brk, vm.mmap_next) = (page_up(end), page_up(end), mmap_next);
+    }
+    mm.poke(sp, &stack).map_err(|_| ENOMEM)?;
+    Ok(Image { mm, entry, sp })
 }
 
 /// Maps the PT_LOAD segments of `elf` at `base`, all below `limit`; returns their end.
+/// Pages are read from `image` on first touch.
 fn load_segments(
     elf: &elf::Elf,
-    image: &[u8],
-    root: u64,
+    image: &Bytes,
+    mm: &Mm,
     base: usize,
     limit: usize,
 ) -> Result<usize, usize> {
     let mut end = 0;
-    for p in elf.phdrs.iter().filter(|p| p.kind == PT_LOAD) {
+    let mut vm = mm.vm.lock();
+    for p in elf
+        .phdrs
+        .iter()
+        .filter(|p| p.kind == PT_LOAD && p.memsz > 0)
+    {
         let start = base.checked_add(p.vaddr).ok_or(ENOEXEC)?;
         let seg_end = start.checked_add(p.memsz).filter(|&e| e <= limit);
         end = end.max(seg_end.ok_or(ENOEXEC)?);
@@ -792,8 +726,23 @@ fn load_segments(
             write: p.flags & PF_W != 0,
             exec: p.flags & PF_X != 0,
         };
-        let data = &image[p.offset..p.offset + p.filesz];
-        map(root, start, p.memsz, data, prot).map_err(|_| ENOMEM)?;
+        image
+            .get(p.offset..p.offset.saturating_add(p.filesz))
+            .ok_or(ENOEXEC)?;
+        // Whole pages, as Linux maps them: the file is laid out page-congruent to memory.
+        let page = start & !(PAGE - 1);
+        let file = FileData {
+            data: image.clone(),
+            offset: p.offset.checked_sub(start - page).ok_or(ENOEXEC)?,
+            end: start + p.filesz,
+        };
+        let area = Area {
+            end: page_up(start + p.memsz),
+            prot,
+            shared: false,
+            file: Some(file),
+        };
+        vm.insert(page, area);
     }
     Ok(end)
 }

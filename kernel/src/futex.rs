@@ -114,14 +114,21 @@ fn wait(root: u64, addr: usize, val: u32, deadline: Option<u64>, bitset: u32) ->
         bitset,
         woken: AtomicBool::new(false),
     });
-    {
-        // Checked and queued under the lock: a waker that changed the word first is seen
-        // here; one that changes it later finds us queued.
-        let mut waiters = WAITERS.lock();
-        if read_word(addr)? != val {
-            return Err(EAGAIN);
+    loop {
+        {
+            // Checked and queued under the lock: a waker that changed the word first is seen
+            // here; one that changes it later finds us queued.
+            let mut waiters = WAITERS.lock();
+            match read_word(addr) {
+                Ok(v) if v != val => return Err(EAGAIN),
+                Ok(_) => {
+                    waiters.push(me.clone());
+                    break;
+                }
+                Err(_) => {} // not present yet: faults aren't served with the lock held
+            }
         }
-        waiters.push(me.clone());
+        read_word(addr)?; // faults the page in, or fails for good
     }
     loop {
         if me.woken.load(SeqCst) {
@@ -174,12 +181,17 @@ fn requeue(
     if !addr2.is_multiple_of(4) {
         return Err(EINVAL);
     }
-    let mut waiters = WAITERS.lock();
-    if let Some(v) = expect
-        && read_word(addr)? != v
-    {
-        return Err(EAGAIN);
-    }
+    let mut waiters = loop {
+        let waiters = WAITERS.lock();
+        match expect.map(|v| read_word(addr).map(|w| w == v)) {
+            None | Some(Ok(true)) => break waiters,
+            Some(Ok(false)) => return Err(EAGAIN),
+            Some(Err(_)) => {
+                drop(waiters);
+                read_word(addr)?; // see `wait`
+            }
+        }
+    };
     let (mut woken, mut moved) = (0, 0);
     waiters.retain(|w| {
         if w.root != root || w.addr.load(SeqCst) != addr {

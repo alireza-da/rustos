@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, fence};
 use spin::LazyLock;
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::mapper::TranslateResult;
+use x86_64::structures::paging::page_table::PageTableEntry;
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags as F, PhysFrame,
     Size4KiB, Translate,
@@ -98,7 +99,7 @@ fn user_flags(prot: Prot) -> F {
 }
 
 /// User page protection, as in mmap's PROT_* bits.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Prot {
     pub read: bool,
     pub write: bool,
@@ -117,12 +118,13 @@ pub fn map_user(root: u64, virt: usize, phys: u64, prot: Prot) -> Result<(), &'s
     Ok(())
 }
 
-/// Removes user page `virt` and returns its frame, which the caller frees.
-pub fn unmap_user(root: u64, virt: usize) -> Option<u64> {
+/// Maps user page `virt` to `phys`, replacing what it mapped before (copy-on-write).
+pub fn set_page(root: u64, virt: usize, phys: u64, prot: Prot) -> Result<(), &'static str> {
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt as u64));
-    let (frame, flush) = table(root).unmap(page).ok()?;
-    flush.flush();
-    Some(frame.start_address().as_u64())
+    if let Ok((_, flush)) = table(root).unmap(page) {
+        flush.flush();
+    }
+    map_user(root, virt, phys, prot)
 }
 
 /// Changes the protection of mapped user page `virt`; false if it isn't mapped.
@@ -137,18 +139,10 @@ pub fn protect_user(root: u64, virt: usize, prot: Prot) -> bool {
     }
 }
 
-/// Frame behind page `virt`, whether or not user code may access it.
-pub fn mapped_page(root: u64, virt: usize) -> Option<u64> {
+/// Frame behind user page `virt` and whether it is writable, if the page is present.
+pub fn pte(root: u64, virt: usize) -> Option<(u64, bool)> {
     match table(root).translate(VirtAddr::new(virt as u64)) {
-        TranslateResult::Mapped { frame, .. } => Some(frame.start_address().as_u64()),
-        _ => None,
-    }
-}
-
-/// Physical page and writability of user page `virt` (must be below `USER_END`).
-pub fn user_page(root: u64, virt: usize) -> Option<(u64, bool)> {
-    match table(root).translate(VirtAddr::new(virt as u64)) {
-        TranslateResult::Mapped { frame, flags, .. } if flags.contains(F::USER_ACCESSIBLE) => {
+        TranslateResult::Mapped { frame, flags, .. } => {
             Some((frame.start_address().as_u64(), flags.contains(F::WRITABLE)))
         }
         _ => None,
@@ -192,14 +186,17 @@ fn flush_local() {
 /// each other's requests.
 pub fn flush_tlb(root: u64) {
     if cpu::count() == 1 {
-        return; // the page table edit already flushed this CPU
+        if current_root() == root {
+            flush_local();
+        }
+        return;
     }
     let _one = SHOOTDOWN.lock();
     let on = irq_save(); // stay on one CPU while picking the others
     assert!(on, "TLB shootdown with interrupts off");
     let me = cpu::index();
     if current_root() == root {
-        flush_local(); // this thread may have moved here from the CPU that did the edit
+        flush_local(); // also: this thread may have moved here from the CPU that did the edit
     }
     fence(SeqCst); // the edit is visible before `LOADED` is read (see `switch_root`)
     for i in (0..cpu::count()).filter(|&i| i != me && LOADED[i].load(SeqCst) == root) {
@@ -227,44 +224,55 @@ fn user_entries(level: u8) -> core::ops::Range<usize> {
     if level == 4 { 0..256 } else { 0..512 }
 }
 
-/// Duplicate of `root`: same kernel half, a private copy of every user page.
-// shortcut: copies every page at fork; switch to copy-on-write once page faults can resolve it.
-pub fn fork_address_space(root: u64) -> Option<u64> {
+/// Copy of `root` for a child process: new page tables mapping the same frames.
+/// `share(virt, frame)` is called for every present user page and says whether the page
+/// stays writable in both (shared memory) or turns read-only in both (copy-on-write); None
+/// fails the copy. The caller flushes `root`'s TLB.
+pub fn fork_address_space(
+    root: u64,
+    share: &mut dyn FnMut(usize, u64) -> Option<bool>,
+) -> Option<u64> {
     let new = new_address_space()?;
-    if copy_table(root, new, 4).is_none() {
+    if copy_table(root, new, 4, 0, share).is_none() {
         free_address_space(new);
         return None;
     }
     Some(new)
 }
 
-fn copy_table(src: u64, dst: u64, level: u8) -> Option<()> {
+fn copy_table(
+    src: u64,
+    dst: u64,
+    level: u8,
+    base: usize,
+    share: &mut dyn FnMut(usize, u64) -> Option<bool>,
+) -> Option<()> {
+    let span = 1usize << (12 + 9 * (level as usize - 1));
     for i in user_entries(level) {
-        let entry = &table_at(src)[i];
+        let entry = &mut table_at(src)[i];
         if !entry.flags().contains(F::PRESENT) {
             continue;
         }
-        let from = entry.addr().as_u64();
-        let frame = mm::alloc_frame()?;
-        let (old, new) = (
-            mm::phys_to_virt(from) as *const u8,
-            mm::phys_to_virt(frame) as *mut u8,
-        );
+        let virt = base + i * span;
         if level == 1 {
-            unsafe { core::ptr::copy_nonoverlapping(old, new, mm::PAGE_SIZE as usize) };
-        } else {
-            unsafe { core::ptr::write_bytes(new, 0, mm::PAGE_SIZE as usize) };
+            let mut flags = entry.flags();
+            if !share(virt, entry.addr().as_u64())? {
+                flags.remove(F::WRITABLE);
+                entry.set_flags(flags);
+            }
+            table_at(dst)[i].set_addr(entry.addr(), flags);
+            continue;
         }
+        let table = mm::alloc_frame()?;
+        unsafe { core::ptr::write_bytes(mm::phys_to_virt(table) as *mut u8, 0, PAGE) };
         // Linked before recursing, so a failed copy is freed with the rest of `dst`.
-        table_at(dst)[i].set_addr(PhysAddr::new(frame), entry.flags());
-        if level > 1 {
-            copy_table(from, frame, level - 1)?;
-        }
+        table_at(dst)[i].set_addr(PhysAddr::new(table), entry.flags());
+        copy_table(entry.addr().as_u64(), table, level - 1, virt, share)?;
     }
     Some(())
 }
 
-/// Frees `root`, its user page tables and every user page in it (none are shared).
+/// Frees `root` and its user page tables, and releases every user page in it.
 pub fn free_address_space(root: u64) {
     if root == 0 {
         return;
@@ -283,47 +291,62 @@ fn free_table(table: u64, level: u8) {
             if level > 1 {
                 free_table(addr, level - 1);
             } else {
-                unsafe { mm::free_frame(addr) };
+                mm::release(addr);
             }
         }
     }
     unsafe { mm::free_frame(table) };
 }
 
-/// The user mappings of `root` as (start, end, protection), merging neighbouring pages
-/// with the same protection (/proc/pid/maps).
-pub fn user_regions(root: u64) -> alloc::vec::Vec<(usize, usize, Prot)> {
-    let mut out = alloc::vec::Vec::new();
-    collect(root, 4, 0, &mut out);
-    out
-}
+const PAGE: usize = mm::PAGE_SIZE as usize;
 
-fn collect(table: u64, level: u8, base: usize, out: &mut alloc::vec::Vec<(usize, usize, Prot)>) {
+/// Calls `f` on the entry of every present user page in `[start, end)`, skipping empty
+/// tables.
+fn walk(
+    table: u64,
+    level: u8,
+    base: usize,
+    (start, end): (usize, usize),
+    f: &mut dyn FnMut(&mut PageTableEntry),
+) {
     let span = 1usize << (12 + 9 * (level as usize - 1));
     for i in user_entries(level) {
-        let entry = &table_at(table)[i];
-        let flags = entry.flags();
-        if !flags.contains(F::PRESENT) {
+        let lo = base + i * span;
+        let entry = &mut table_at(table)[i];
+        if lo >= end || lo + span <= start || !entry.flags().contains(F::PRESENT) {
             continue;
         }
-        let start = base + i * span;
         if level > 1 {
-            collect(entry.addr().as_u64(), level - 1, start, out);
-            continue;
-        }
-        let user = flags.contains(F::USER_ACCESSIBLE);
-        let prot = Prot {
-            read: user,
-            write: user && flags.contains(F::WRITABLE),
-            exec: user && !flags.contains(F::NO_EXECUTE),
-        };
-        match out.last_mut() {
-            Some((_, end, p)) if *end == start && same(*p, prot) => *end += span,
-            _ => out.push((start, start + span, prot)),
+            walk(entry.addr().as_u64(), level - 1, lo, (start, end), f);
+        } else {
+            f(entry);
         }
     }
 }
 
-fn same(a: Prot, b: Prot) -> bool {
-    (a.read, a.write, a.exec) == (b.read, b.write, b.exec)
+/// Removes every user page in `[start, end)`; returns their frames, for the caller to
+/// release after `flush_tlb`.
+pub fn unmap_range(root: u64, start: usize, end: usize) -> alloc::vec::Vec<u64> {
+    let mut frames = alloc::vec::Vec::new();
+    walk(root, 4, 0, (start, end), &mut |e| {
+        frames.push(e.addr().as_u64());
+        e.set_unused();
+    });
+    frames
+}
+
+/// Sets the protection of every present user page in `[start, end)` to `prot(frame)`.
+/// The caller flushes the TLB.
+pub fn protect_range(root: u64, start: usize, end: usize, prot: &dyn Fn(u64) -> Prot) {
+    walk(root, 4, 0, (start, end), &mut |e| {
+        let frame = e.addr();
+        e.set_addr(frame, user_flags(prot(frame.as_u64())));
+    });
+}
+
+/// User pages present in `root` (the resident set).
+pub fn resident_pages(root: u64) -> usize {
+    let mut n = 0;
+    walk(root, 4, 0, (0, super::USER_END), &mut |_| n += 1);
+    n
 }

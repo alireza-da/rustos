@@ -17,6 +17,7 @@ use crate::sync::ProcessMutex as Mutex;
 use crate::arch;
 use crate::process::{Process, Task};
 use crate::sync::IrqMutex;
+use crate::vm::Mm;
 
 // shortcut: stacks come from the heap with no guard page, so an overflow corrupts the heap silently; map stacks with guard pages once there is a kernel virtual allocator.
 const STACK_SIZE: usize = 64 * 1024;
@@ -30,8 +31,8 @@ struct Thread {
     rsp: usize,
     /// Kernel stack top, used on entry from user mode. 0 for idle threads.
     kstack_top: usize,
-    /// User address space (page table root); 0 for kernel threads.
-    root: u64,
+    /// User address space; none for kernel threads.
+    mm: Option<Arc<Mm>>,
     /// User thread-local storage base (FS on x86_64).
     tls: u64,
     process: Option<Arc<Mutex<Process>>>,
@@ -93,7 +94,7 @@ pub fn init_cpu() {
         id: IDLE_ID,
         rsp: 0,
         kstack_top: 0,
-        root: 0,
+        mm: None,
         tls: 0,
         process: None,
         task: None,
@@ -115,11 +116,11 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) {
     SCHED.lock().ready.push_back(t);
 }
 
-/// User thread `task` of `process` in address space `root`, starting in user mode with
+/// User thread `task` of `process` in address space `mm`, starting in user mode with
 /// `regs` and the caller's FPU state (fork, clone).
 pub fn spawn_user(
     regs: &arch::UserRegs,
-    root: u64,
+    mm: Arc<Mm>,
     tls: u64,
     process: Arc<Mutex<Process>>,
     task: Arc<Task>,
@@ -128,7 +129,7 @@ pub fn spawn_user(
     arch::save_fpu(&mut fpu);
     let mut t = new_thread(task.tid, fpu);
     t.rsp = arch::init_user_thread_stack(t.kstack_top, regs);
-    (t.root, t.tls, t.process, t.task) = (root, tls, Some(process), Some(task));
+    (t.mm, t.tls, t.process, t.task) = (Some(mm), tls, Some(process), Some(task));
     SCHED.lock().ready.push_back(t);
 }
 
@@ -139,7 +140,7 @@ fn new_thread(id: u64, fpu: Box<arch::FpuState>) -> Box<Thread> {
         id,
         rsp: 0,
         kstack_top: top,
-        root: 0,
+        mm: None,
         tls: 0,
         process: None,
         task: None,
@@ -159,6 +160,14 @@ pub fn current_process() -> Option<Arc<Mutex<Process>>> {
 
 pub fn current_task() -> Option<Arc<Task>> {
     SCHED.lock().current().task.clone()
+}
+
+pub fn current_mm() -> Option<Arc<Mm>> {
+    SCHED.lock().current().mm.clone()
+}
+
+fn root(t: &Thread) -> u64 {
+    t.mm.as_ref().map_or(0, |mm| mm.root)
 }
 
 /// Where thread `id` is: the CPU it runs on or last ran on, and whether it is running now.
@@ -182,13 +191,12 @@ pub fn become_user(process: Arc<Mutex<Process>>, task: Arc<Task>) {
     (t.process, t.task) = (Some(process), Some(task));
 }
 
-/// Switches the current thread to address space `root` (0: none) and returns the old one,
-/// which the caller frees.
-pub fn replace_root(root: u64) -> u64 {
+/// Switches the current thread to address space `mm` and returns the old one.
+pub fn replace_mm(mm: Option<Arc<Mm>>) -> Option<Arc<Mm>> {
     let mut s = SCHED.lock();
     let t = s.current();
-    let old = core::mem::replace(&mut t.root, root);
-    arch::activate(t.kstack_top, t.root, t.tls);
+    let old = core::mem::replace(&mut t.mm, mm);
+    arch::activate(t.kstack_top, root(t), t.tls);
     old
 }
 
@@ -200,7 +208,7 @@ pub fn set_tls(tls: u64) {
     let mut s = SCHED.lock();
     let t = s.current();
     t.tls = tls;
-    arch::activate(t.kstack_top, t.root, t.tls);
+    arch::activate(t.kstack_top, root(t), t.tls);
 }
 
 pub fn yield_now() {
@@ -259,7 +267,7 @@ fn reschedule(exiting: bool) {
     let mut old = cpu.current.replace(next).unwrap();
     let new = cpu.current.as_mut().unwrap();
     new.cpu = index;
-    let (new_rsp, kstack_top, root, tls) = (new.rsp, new.kstack_top, new.root, new.tls);
+    let (new_rsp, kstack_top, root, tls) = (new.rsp, new.kstack_top, root(new), new.tls);
     arch::save_fpu(&mut old.fpu);
     arch::restore_fpu(&new.fpu);
     let old_rsp: *mut usize = &mut old.rsp;
