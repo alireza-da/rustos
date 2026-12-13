@@ -11,7 +11,8 @@ use crate::sync::IrqMutex as Mutex;
 use crate::syscall::errno::{
     EACCES, EAGAIN, EBADF, EINVAL, EISDIR, ENOSPC, EPIPE, ERESTARTSYS, ESPIPE,
 };
-use crate::{arch, sched, signal};
+use crate::wait::{self, WaitQueue};
+use crate::{arch, signal};
 
 const PIPE_CAPACITY: usize = 64 * 1024;
 pub const O_NONBLOCK: u32 = 0o4000;
@@ -24,6 +25,36 @@ pub enum Target {
     Inode(Arc<Inode>),
     PipeRead(Arc<Pipe>),
     PipeWrite(Arc<Pipe>),
+    /// eventfd, timerfd, signalfd, epoll and sockets.
+    Stream(Arc<dyn Stream>),
+}
+
+// poll(2) events; epoll uses the same bits.
+pub const POLLIN: u32 = 0x1;
+pub const POLLPRI: u32 = 0x2;
+pub const POLLOUT: u32 = 0x4;
+pub const POLLERR: u32 = 0x8;
+pub const POLLHUP: u32 = 0x10;
+pub const POLLNVAL: u32 = 0x20;
+pub const POLLRDNORM: u32 = 0x40;
+pub const POLLWRNORM: u32 = 0x100;
+
+/// A file that isn't a filesystem node or a pipe.
+pub trait Stream: Send + Sync {
+    /// Blocks unless `nonblock`; an interrupted wait gives ERESTARTSYS.
+    fn read(&self, buf: &mut [u8], nonblock: bool) -> Result<usize, usize>;
+    fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, usize>;
+    /// Events (POLLIN...) ready now.
+    fn poll(&self) -> u32;
+    /// Woken when `poll` may have changed.
+    fn queue(&self) -> &WaitQueue;
+    /// When `poll` changes by itself (a timer expiring), in `arch::now_us` time.
+    fn wake_at(&self) -> Option<u64> {
+        None
+    }
+    /// What /proc/<pid>/fd shows.
+    fn describe(&self) -> String;
+    fn as_any(&self) -> &dyn core::any::Any;
 }
 
 pub struct OpenFile {
@@ -44,6 +75,8 @@ pub struct Pipe {
     buf: Mutex<VecDeque<u8>>,
     readers: AtomicUsize,
     writers: AtomicUsize,
+    /// Readers and writers waiting for data, room or the other end closing.
+    wq: WaitQueue,
 }
 
 impl OpenFile {
@@ -66,6 +99,7 @@ impl OpenFile {
             buf: Mutex::new(VecDeque::new()),
             readers: AtomicUsize::new(1),
             writers: AtomicUsize::new(1),
+            wq: WaitQueue::new(),
         });
         (
             Self::new(Target::PipeRead(pipe.clone()), String::new(), 0),
@@ -88,6 +122,7 @@ impl OpenFile {
             Target::PipeRead(p) | Target::PipeWrite(p) => {
                 format!("pipe:[{}]", Arc::as_ptr(p) as usize & 0xffff_ffff)
             }
+            Target::Stream(s) => s.describe(),
         }
     }
 
@@ -106,28 +141,86 @@ impl OpenFile {
                 }
                 read_device(node, buf, self.nonblocking())
             }
-            // Blocks (by yielding) until data arrives or every writer is gone.
-            // shortcut: busy-yield instead of a wait queue.
-            Target::PipeRead(pipe) => loop {
-                {
+            // Sleeps until data arrives or every writer is gone.
+            Target::PipeRead(pipe) => {
+                let mut take = || {
                     let mut q = pipe.buf.lock();
-                    if !q.is_empty() || pipe.writers.load(Ordering::Acquire) == 0 {
-                        let n = q.len().min(buf.len());
-                        for (dst, src) in buf.iter_mut().zip(q.drain(..n)) {
-                            *dst = src;
-                        }
-                        return Ok(n);
+                    if q.is_empty() && pipe.writers.load(Ordering::Acquire) != 0 {
+                        return None;
                     }
-                }
-                if self.nonblocking() {
-                    return Err(EAGAIN);
-                }
-                if signal::interrupted() {
-                    return Err(ERESTARTSYS);
-                }
-                sched::yield_now();
-            },
+                    let n = q.len().min(buf.len());
+                    for (dst, src) in buf.iter_mut().zip(q.drain(..n)) {
+                        *dst = src;
+                    }
+                    Some(n)
+                };
+                let n = match self.nonblocking() {
+                    true => take().ok_or(EAGAIN)?,
+                    false => wait::wait(&[&pipe.wq], None, true, take).map_err(|_| ERESTARTSYS)?,
+                };
+                pipe.wq.wake_all(); // room for writers
+                Ok(n)
+            }
             Target::PipeWrite(_) => Err(EBADF),
+            Target::Stream(s) => s.read(buf, self.nonblocking()),
+        }
+    }
+
+    /// Events (POLLIN...) ready now.
+    pub fn poll(&self) -> u32 {
+        let full = |p: &Pipe| p.buf.lock().len() >= PIPE_CAPACITY;
+        match &self.target {
+            Target::Inode(n) if matches!(n.kind, Kind::Device(Device::Console)) => {
+                let input = if crate::tty::readable() {
+                    POLLIN | POLLRDNORM
+                } else {
+                    0
+                };
+                input | POLLOUT | POLLWRNORM
+            }
+            Target::Inode(_) => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,
+            Target::PipeRead(p) => {
+                let data = if p.buf.lock().is_empty() {
+                    0
+                } else {
+                    POLLIN | POLLRDNORM
+                };
+                data | if p.writers.load(Ordering::Acquire) == 0 {
+                    POLLHUP
+                } else {
+                    0
+                }
+            }
+            Target::PipeWrite(p) if p.readers.load(Ordering::Acquire) == 0 => POLLERR,
+            Target::PipeWrite(p) if full(p) => 0,
+            Target::PipeWrite(_) => POLLOUT | POLLWRNORM,
+            Target::Stream(s) => s.poll(),
+        }
+    }
+
+    /// Woken when `poll` may have changed; `None` if it never does.
+    pub fn queue(&self) -> Option<&WaitQueue> {
+        match &self.target {
+            Target::Inode(n) if matches!(n.kind, Kind::Device(Device::Console)) => {
+                Some(&crate::tty::INPUT)
+            }
+            Target::Inode(_) => None,
+            Target::PipeRead(p) | Target::PipeWrite(p) => Some(&p.wq),
+            Target::Stream(s) => Some(s.queue()),
+        }
+    }
+
+    pub fn wake_at(&self) -> Option<u64> {
+        match &self.target {
+            Target::Stream(s) => s.wake_at(),
+            _ => None,
+        }
+    }
+
+    pub fn stream(&self) -> Option<&Arc<dyn Stream>> {
+        match &self.target {
+            Target::Stream(s) => Some(s),
+            _ => None,
         }
     }
 
@@ -155,25 +248,33 @@ impl OpenFile {
                         signal::send_self(signal::SIGPIPE);
                         return if done > 0 { Ok(done) } else { Err(EPIPE) };
                     }
-                    {
+                    let n = {
                         let mut q = pipe.buf.lock();
                         let n = (PIPE_CAPACITY - q.len()).min(data.len() - done);
                         q.extend(&data[done..done + n]);
-                        done += n;
+                        n
+                    };
+                    if n > 0 {
+                        pipe.wq.wake_all();
                     }
+                    done += n;
                     if done < data.len() {
                         if self.nonblocking() {
                             return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                         }
-                        if signal::interrupted() {
+                        let room = || {
+                            let full = pipe.buf.lock().len() >= PIPE_CAPACITY;
+                            (!full || pipe.readers.load(Ordering::Acquire) == 0).then_some(())
+                        };
+                        if wait::wait(&[&pipe.wq], None, true, room).is_err() {
                             return if done > 0 { Ok(done) } else { Err(ERESTARTSYS) };
                         }
-                        sched::yield_now();
                     }
                 }
                 Ok(done)
             }
             Target::PipeRead(_) => Err(EBADF),
+            Target::Stream(s) => s.write(data, self.nonblocking()),
         }
     }
 
@@ -245,8 +346,11 @@ impl Drop for OpenFile {
         match &self.target {
             Target::PipeRead(p) => p.readers.fetch_sub(1, Ordering::Release),
             Target::PipeWrite(p) => p.writers.fetch_sub(1, Ordering::Release),
-            Target::Inode(_) => 0,
+            Target::Inode(_) | Target::Stream(_) => 0,
         };
+        if let Target::PipeRead(p) | Target::PipeWrite(p) = &self.target {
+            p.wq.wake_all(); // the other end sees end-of-file or a broken pipe
+        }
     }
 }
 

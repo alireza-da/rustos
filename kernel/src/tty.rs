@@ -8,6 +8,7 @@ use crate::process;
 use crate::signal::{SIGINT, SIGQUIT, SIGTSTP, SIGWINCH};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{EAGAIN, EINVAL, ENOTTY, ERESTARTSYS};
+use crate::wait::{self, WaitQueue};
 
 // termios flags (include/uapi/asm-generic/termbits.h).
 const IGNCR: u32 = 0o200;
@@ -88,7 +89,18 @@ pub fn poll_input() {
             None => break,
         }
     }
+    if TTY.lock().readable() {
+        INPUT.wake_all();
+    }
 }
+
+/// Whether the console has input a read would return now.
+pub fn readable() -> bool {
+    TTY.lock().readable()
+}
+
+/// Readers waiting for input.
+pub static INPUT: WaitQueue = WaitQueue::new();
 
 impl Tty {
     fn canonical(&self) -> bool {
@@ -202,6 +214,14 @@ impl Tty {
         }
     }
 
+    /// Whether a read would return now.
+    pub fn readable(&self) -> bool {
+        match self.canonical() {
+            true => !self.lines.is_empty(),
+            false => !self.raw.is_empty() || self.cc[VMIN] == 0,
+        }
+    }
+
     /// Non-blocking read: Some(n) if read() can return now.
     fn try_read(&mut self, buf: &mut [u8]) -> Option<usize> {
         if self.canonical() {
@@ -267,19 +287,10 @@ impl Tty {
 /// `nonblock`) fails with EAGAIN.
 // shortcut: background process groups read too instead of getting SIGTTIN.
 pub fn read(buf: &mut [u8], nonblock: bool) -> Result<usize, usize> {
-    loop {
-        if let Some(n) = TTY.lock().try_read(buf) {
-            return Ok(n);
-        }
-        if nonblock {
-            return Err(EAGAIN);
-        }
-        if crate::signal::interrupted() {
-            return Err(ERESTARTSYS);
-        }
-        // shortcut: polls by yielding; a wait queue woken by input would let it sleep.
-        crate::sched::yield_now();
+    if nonblock {
+        return TTY.lock().try_read(buf).ok_or(EAGAIN);
     }
+    wait::wait(&[&INPUT], None, true, || TTY.lock().try_read(buf)).map_err(|_| ERESTARTSYS)
 }
 
 pub fn write(data: &[u8]) -> usize {

@@ -6,7 +6,7 @@
 // stealing) when lock contention shows up beyond a few CPUs.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
@@ -41,6 +41,10 @@ struct Thread {
     fpu: Box<arch::FpuState>,
     /// CPU it last ran on.
     cpu: usize,
+    /// Going to sleep (see `prepare_sleep`); a `wake` clears it.
+    sleeping: bool,
+    /// When a timed sleep ends, in `arch::now_us` time.
+    deadline: Option<u64>,
     /// `None` for idle threads, which run on the bootloader's stacks.
     _stack: Option<Box<[MaybeUninit<u8>]>>,
 }
@@ -51,16 +55,27 @@ struct Thread {
 struct Cpu {
     current: Option<Box<Thread>>,
     idle: Option<Box<Thread>>,
-    /// The thread just switched away from, and whether it exited. Another CPU must not
-    /// pick it up before its registers are saved, so it joins the ready queue (or is
-    /// freed) only in `finish_switch`, run by the next thread on this CPU.
-    prev: Option<(Box<Thread>, bool)>,
+    /// The thread just switched away from, and why. Another CPU must not pick it up
+    /// before its registers are saved, so it joins the ready queue (or goes to sleep, or
+    /// is freed) only in `finish_switch`, run by the next thread on this CPU.
+    prev: Option<(Box<Thread>, Why)>,
     slice_left: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Why {
+    Yield,
+    Sleep,
+    Exit,
 }
 
 struct Sched {
     ready: VecDeque<Box<Thread>>,
     cpus: Vec<Cpu>,
+    /// Threads waiting for a `wake`, by id.
+    asleep: BTreeMap<u64, Box<Thread>>,
+    /// Timed sleeps: (deadline, thread id).
+    timers: BTreeSet<(u64, u64)>,
 }
 
 impl Sched {
@@ -80,6 +95,8 @@ impl Sched {
 static SCHED: IrqMutex<Sched> = IrqMutex::new(Sched {
     ready: VecDeque::new(),
     cpus: Vec::new(),
+    asleep: BTreeMap::new(),
+    timers: BTreeSet::new(),
 });
 static NEXT_ID: AtomicU64 = AtomicU64::new(IDLE_ID + 1);
 
@@ -100,6 +117,8 @@ pub fn init_cpu() {
         task: None,
         fpu: Box::default(),
         cpu: i,
+        sleeping: false,
+        deadline: None,
         _stack: None,
     }));
 }
@@ -146,6 +165,8 @@ fn new_thread(id: u64, fpu: Box<arch::FpuState>) -> Box<Thread> {
         task: None,
         fpu,
         cpu: 0,
+        sleeping: false,
+        deadline: None,
         _stack: Some(stack),
     })
 }
@@ -175,7 +196,7 @@ pub fn whereabouts(id: u64) -> Option<(usize, bool)> {
     let s = SCHED.lock();
     let running = s.cpus.iter().flat_map(|c| &c.current);
     let prev = s.cpus.iter().filter_map(|c| c.prev.as_ref().map(|p| &p.0));
-    let waiting = s.ready.iter().chain(prev);
+    let waiting = s.ready.iter().chain(prev).chain(s.asleep.values());
     let mut found = running
         .map(|t| (t, true))
         .chain(waiting.map(|t| (t, false)));
@@ -212,18 +233,90 @@ pub fn set_tls(tls: u64) {
 }
 
 pub fn yield_now() {
-    reschedule(false);
+    reschedule(Why::Yield);
 }
 
 pub fn exit() -> ! {
-    reschedule(true);
+    reschedule(Why::Exit);
     unreachable!("exited thread was scheduled again");
+}
+
+/// First step of sleeping: from here on, a `wake` of this thread cancels the coming
+/// `sleep`. Check the condition waited for after this, so no wake-up is missed.
+pub fn prepare_sleep() {
+    SCHED.lock().current().sleeping = true;
+}
+
+/// Undoes `prepare_sleep` (the condition already holds).
+pub fn cancel_sleep() {
+    SCHED.lock().current().sleeping = false;
+}
+
+/// Sleeps until woken, or until `deadline` (`arch::now_us` time), unless woken since
+/// `prepare_sleep`. Wake-ups may be spurious: callers check their condition again.
+pub fn sleep(deadline: Option<u64>) {
+    {
+        let mut s = SCHED.lock();
+        let t = s.current();
+        if !t.sleeping {
+            return;
+        }
+        if let Some(d) = deadline {
+            if d <= arch::now_us() {
+                t.sleeping = false;
+                return;
+            }
+            let id = t.id;
+            t.deadline = Some(d);
+            s.timers.insert((d, id));
+        }
+    }
+    reschedule(Why::Sleep);
+}
+
+/// Wakes thread `id` if it sleeps, or cancels the sleep it is preparing.
+pub fn wake(id: u64) {
+    let mut s = SCHED.lock();
+    if let Some(mut t) = s.asleep.remove(&id) {
+        t.sleeping = false;
+        if let Some(d) = t.deadline.take() {
+            s.timers.remove(&(d, id));
+        }
+        s.ready.push_back(t);
+        return;
+    }
+    // Not parked yet: running, just switched away from, or preempted while preparing.
+    let s = &mut *s;
+    let cpus = s.cpus.iter_mut().flat_map(|c| {
+        c.current
+            .iter_mut()
+            .chain(c.prev.iter_mut().map(|p| &mut p.0))
+    });
+    if let Some(t) = cpus.chain(s.ready.iter_mut()).find(|t| t.id == id) {
+        t.sleeping = false;
+    }
+}
+
+/// Wakes the threads whose timed sleep is over.
+fn wake_expired(s: &mut Sched) {
+    let now = arch::now_us();
+    while let Some(&(d, id)) = s.timers.first()
+        && d <= now
+    {
+        s.timers.pop_first();
+        if let Some(mut t) = s.asleep.remove(&id) {
+            t.sleeping = false;
+            t.deadline = None;
+            s.ready.push_back(t);
+        }
+    }
 }
 
 /// Called from the timer interrupt, after EOI.
 pub fn tick() {
     let switch = {
         let mut s = SCHED.lock();
+        wake_expired(&mut s);
         let cpu = s.cpu();
         let Some(cur) = &cpu.current else { return };
         let idle = cur.id == IDLE_ID;
@@ -232,7 +325,7 @@ pub fn tick() {
         idle || cpu.slice_left == 0
     };
     if switch {
-        reschedule(false);
+        reschedule(Why::Yield);
     }
 }
 
@@ -247,13 +340,13 @@ pub(crate) extern "C" fn thread_start(arg: usize) -> ! {
     exit()
 }
 
-fn reschedule(exiting: bool) {
+fn reschedule(why: Why) {
     // Interrupts stay off from here until this thread is switched back in.
     let irqs = arch::irq_save();
     let mut s = SCHED.lock();
     let next = match s.ready.pop_front() {
         Some(t) => t,
-        None if exiting => s.cpu().idle.take().expect("idle thread missing"),
+        None if why != Why::Yield => s.cpu().idle.take().expect("idle thread missing"),
         None => {
             s.cpu().slice_left = TIME_SLICE;
             drop(s);
@@ -271,7 +364,7 @@ fn reschedule(exiting: bool) {
     arch::save_fpu(&mut old.fpu);
     arch::restore_fpu(&new.fpu);
     let old_rsp: *mut usize = &mut old.rsp;
-    cpu.prev = Some((old, exiting));
+    cpu.prev = Some((old, why));
     drop(s);
     arch::activate(kstack_top, root, tls);
     unsafe { arch::switch_context(old_rsp, new_rsp) };
@@ -283,13 +376,16 @@ fn reschedule(exiting: bool) {
 /// now, so it can be queued again, or freed if it exited.
 pub(crate) extern "C" fn finish_switch() {
     let mut s = SCHED.lock();
-    let Some((t, exited)) = s.cpu().prev.take() else {
+    let Some((t, why)) = s.cpu().prev.take() else {
         return;
     };
-    let dead = if exited {
+    let dead = if why == Why::Exit {
         Some(t) // its stack is no longer in use: we are on the next thread's
     } else if t.id == IDLE_ID {
         s.cpu().idle = Some(t);
+        None
+    } else if why == Why::Sleep && t.sleeping {
+        s.asleep.insert(t.id, t);
         None
     } else {
         s.ready.push_back(t);

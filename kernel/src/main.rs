@@ -42,6 +42,7 @@ mod sync;
 mod syscall;
 mod tty;
 mod vm;
+mod wait;
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]

@@ -19,7 +19,7 @@ use crate::arch::{self, UserRegs, nr};
 use crate::process::{self, Task};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{EINTR, EINVAL, ERESTARTNOHAND, ERESTARTSYS};
-use crate::{sched, syscall};
+use crate::{sched, syscall, wait};
 
 pub const SIGINT: usize = 2;
 pub const SIGQUIT: usize = 3;
@@ -158,7 +158,17 @@ impl SigState {
     pub fn remove_task(&self, tid: u64) -> bool {
         let mut tasks = self.tasks.lock();
         tasks.retain(|t| t.tid != tid);
+        for t in tasks.iter() {
+            sched::wake(t.tid); // an exec may be waiting for the others to go
+        }
         tasks.is_empty()
+    }
+
+    /// Wakes every thread, to look at a signal or a group exit or stop.
+    fn wake_all(&self) {
+        for t in self.tasks.lock().iter() {
+            sched::wake(t.tid);
+        }
     }
 
     pub fn task(&self, tid: u64) -> Option<Arc<Task>> {
@@ -175,6 +185,7 @@ impl SigState {
             .lock()
             .get_or_insert(GroupExit { status, keep: 0 });
         self.stopped.store(false, SeqCst);
+        self.wake_all();
     }
 
     /// The group's exit status, if it is exiting as a whole.
@@ -201,9 +212,8 @@ impl SigState {
             });
         }
         self.stopped.store(false, SeqCst);
-        while self.thread_count() > 1 {
-            sched::yield_now();
-        }
+        self.wake_all();
+        let _ = wait::until(None, false, || self.thread_count() <= 1);
         *self.exit.lock() = None;
         true
     }
@@ -301,6 +311,7 @@ pub fn send(pid: u64, target: &SigState, sig: usize) {
     if !filter(pid, target, sig) {
         target.pending.fetch_or(bit(sig), SeqCst);
     }
+    target.wake_all(); // also for SIGCONT and SIGKILL, which act even when dropped
 }
 
 /// Marks `sig` pending for thread `task` alone.
@@ -308,6 +319,7 @@ pub fn send_thread(task: &Task, sig: usize) {
     if !filter(task.tgid, &task.group, sig) {
         task.sig.pending.fetch_or(bit(sig), SeqCst);
     }
+    task.group.wake_all(); // a stop or kill concerns them all
 }
 
 pub fn send_self(sig: usize) {
@@ -341,10 +353,9 @@ fn terminate(sig: usize) -> ! {
 /// group stop (it waits until SIGCONT or SIGKILL).
 fn obey_group(task: &Task) {
     let group = &task.group;
-    // shortcut: waits by yielding; a wait queue would let it sleep.
-    while group.stopped.load(SeqCst) && !group.must_exit(task.tid) {
-        sched::yield_now();
-    }
+    let _ = wait::until(None, false, || {
+        !group.stopped.load(SeqCst) || group.must_exit(task.tid)
+    });
     if group.must_exit(task.tid) {
         process::exit_thread(0); // the status is the group's
     }
@@ -527,9 +538,39 @@ pub fn suspend(mask: Option<u64>) -> usize {
         let old = task.sig.blocked.swap(mask & !UNBLOCKABLE, SeqCst);
         *task.sig.suspend_mask.lock() = Some(old);
     }
-    // shortcut: polls by yielding; a wait queue would let it sleep.
-    while !interrupted() {
-        sched::yield_now();
-    }
+    let _ = wait::until(None, false, interrupted);
     ERESTARTNOHAND
+}
+
+/// ppoll, pselect6 and epoll_pwait: blocks `mask` instead for the wait. The old mask comes
+/// back on return from the call, after any handler the wait let in (see `end_wait_mask`).
+pub fn set_wait_mask(mask: u64) {
+    if let Some(task) = sched::current_task() {
+        let old = task.sig.blocked.swap(mask & !UNBLOCKABLE, SeqCst);
+        *task.sig.suspend_mask.lock() = Some(old);
+    }
+}
+
+/// Ends a `set_wait_mask` wait: unless a signal interrupted it (its handler then runs with
+/// the wait mask, as in Linux), the old mask comes back now.
+pub fn end_wait_mask() {
+    if let Some(task) = sched::current_task()
+        && !interrupted()
+        && let Some(old) = task.sig.suspend_mask.lock().take()
+    {
+        task.sig.blocked.store(old, SeqCst);
+    }
+}
+
+/// signalfd: takes the lowest pending signal in `mask`, the thread's own first.
+pub fn dequeue(mask: u64) -> Option<usize> {
+    let task = sched::current_task()?;
+    let ready =
+        (task.group.pending.load(SeqCst) | task.sig.pending.load(SeqCst)) & mask & !UNBLOCKABLE;
+    if ready == 0 {
+        return None;
+    }
+    let sig = ready.trailing_zeros() as usize + 1;
+    task.group.take(&task.sig, sig);
+    Some(sig)
 }

@@ -159,6 +159,7 @@ extern "x86-interrupt" fn flush_tlb(frame: InterruptStackFrame) {
 extern "x86-interrupt" fn device(frame: InterruptStackFrame) {
     let user = enter(&frame);
     apic::eoi();
+    crate::drivers::interrupt();
     leave(user);
 }
 
