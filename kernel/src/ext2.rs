@@ -81,10 +81,22 @@ fn put32(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
 }
 
-/// Whether `disk` holds an ext2/3/4 filesystem.
-pub fn probe(disk: &Disk) -> bool {
-    let mut magic = [0u8; 2];
-    disk.read(1024 + 56, &mut magic).is_ok() && u16::from_le_bytes(magic) == MAGIC
+/// Which of ext2, ext3 and ext4 `disk` holds, by its features, if any.
+pub fn probe(disk: &Disk) -> Option<&'static str> {
+    let mut sb = [0u8; 1024];
+    disk.read(1024, &mut sb).ok()?;
+    if get16(&sb, 56) as u16 != MAGIC {
+        return None;
+    }
+    const HAS_JOURNAL: u64 = 4;
+    let ext4 = INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX_BG;
+    Some(if get32(&sb, 96) as u32 & ext4 != 0 {
+        "ext4"
+    } else if get32(&sb, 92) & HAS_JOURNAL != 0 {
+        "ext3"
+    } else {
+        "ext2"
+    })
 }
 
 /// One on-disk inode record.

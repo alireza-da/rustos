@@ -740,7 +740,7 @@ fn make_fs(
     read_only: bool,
 ) -> Result<(Arc<Inode>, &'static str), usize> {
     Ok(match fstype {
-        "ext2" | "ext3" | "ext4" | "" | "auto" => {
+        "ext2" | "ext3" | "ext4" | "vfat" | "" | "auto" => {
             // shortcut: a relative device path is taken from /, not the caller's directory.
             let node = resolve("/", source, true)?;
             let Kind::Block(disk) = &node.kind else {
@@ -766,18 +766,21 @@ fn open_disk(
     if supers().iter().any(|sb| Arc::ptr_eq(&sb.disk, disk)) {
         return Err(EBUSY); // shortcut: a disk is mounted once (no shared superblocks)
     }
+    // Like Linux, ext4 mounts any of the family, ext2 and ext3 only their own.
+    let ext = crate::ext2::probe(disk);
     let name = match fstype {
-        "ext2" => "ext2",
-        "ext3" => "ext3",
-        "ext4" => "ext4",
-        _ if crate::ext2::probe(disk) => "ext2",
+        "ext4" if ext.is_some() => "ext4",
+        "ext2" | "ext3" if ext == Some(fstype) => ext.unwrap(),
+        "vfat" if crate::fat::probe(disk) => "vfat",
+        "" | "auto" if ext.is_some() => ext.unwrap(),
+        "" | "auto" if crate::fat::probe(disk) => "vfat",
         _ => return Err(EINVAL),
     };
-    let sb = Super::new(
-        name,
-        crate::ext2::mount(disk.clone(), read_only)?,
-        disk.clone(),
-    );
+    let driver = match name {
+        "vfat" => crate::fat::mount(disk.clone(), read_only)?,
+        _ => crate::ext2::mount(disk.clone(), read_only)?,
+    };
+    let sb = Super::new(name, driver, disk.clone());
     Ok((sb.root(), name))
 }
 

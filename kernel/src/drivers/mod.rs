@@ -1,5 +1,7 @@
 //! Device drivers, found on the PCI bus.
 
+mod ahci;
+mod nvme;
 mod virtio_blk;
 
 use crate::syscall::errno::EIO;
@@ -9,6 +11,8 @@ use crate::{arch, pci, sched};
 pub fn probe() {
     for f in pci::functions() {
         virtio_blk::probe(f);
+        ahci::probe(f);
+        nvme::probe(f);
     }
 }
 

@@ -49,6 +49,7 @@ const BOOT_OK: &str = "reboot: Power down";
 /// Root disk size, and its ext2 partition's (from 1 MiB, leaving room for the backup GPT).
 const DISK_MB: u64 = 64;
 const PART_MB: u64 = 62;
+const FAT_MB: u64 = 48;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -188,7 +189,9 @@ fn build(release: bool) -> Result<PathBuf> {
 fn fresh_disks(iso: &Path) -> Result {
     let target = iso.parent().unwrap();
     root_disk(&target.join("disk.img"), &target.join("rootdir"))?;
-    data_disk(&target.join("data.img"), &target.join("datadir"))
+    data_disk(&target.join("data.img"), &target.join("datadir"))?;
+    fat_disk(&target.join("fat.img"))?;
+    ext4_disk(&target.join("ext4.img"), &target.join("rootdir/bin/hello"))
 }
 
 /// Root filesystem tree: /sbin/init (the test script), busybox with a symlink per applet
@@ -269,6 +272,55 @@ fn data_disk(path: &Path, dir: &Path) -> Result {
         .arg("8M"))
 }
 
+/// A FAT32 disk: an MBR whose one partition (from 1 MiB) holds files with long names.
+fn fat_disk(path: &Path) -> Result {
+    let _ = fs::remove_file(path);
+    fs::File::create(path)?.set_len(FAT_MB << 20)?;
+    let mut sfdisk = Command::new("sfdisk")
+        .args(["-q", "-X", "dos"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    sfdisk.stdin.take().unwrap().write_all(b",,c\n")?;
+    if !sfdisk.wait()?.success() {
+        return Err("sfdisk failed".into());
+    }
+    sh(Command::new("mkfs.vfat")
+        .args(["-F", "32", "--offset", "2048", "-n", "RUSTOS"])
+        .arg(path)
+        .stdout(Stdio::null()))?;
+    let dir = path.with_extension("d");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("Docs"))?;
+    fs::write(dir.join("hello.txt"), "hello from fat\n")?;
+    fs::write(dir.join("Long File Name.txt"), "long name\n")?;
+    fs::write(dir.join("Docs/readme.md"), "docs\n")?;
+    let image = format!("{}@@1M", path.display());
+    for f in ["hello.txt", "Long File Name.txt", "Docs"] {
+        sh(Command::new("mcopy")
+            .args(["-s", "-i", &image])
+            .arg(dir.join(f))
+            .arg("::/"))?;
+    }
+    Ok(())
+}
+
+/// A whole-disk ext4 filesystem with a program on it, mounted read-only by the kernel.
+fn ext4_disk(path: &Path, hello: &Path) -> Result {
+    let dir = path.with_extension("d");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("bin"))?;
+    fs::write(dir.join("hello.txt"), "hello from ext4\n")?;
+    fs::copy(hello, dir.join("bin/hello"))?;
+    fs::copy(BUSYBOX, dir.join("big.bin"))?;
+    let _ = fs::remove_file(path);
+    sh(Command::new("mke2fs")
+        .args(["-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d"])
+        .arg(&dir)
+        .arg(path)
+        .arg("32M"))
+}
+
 /// After a boot test: the filesystems must be consistent and hold what /init wrote.
 fn check_disks(target: &Path) -> Result {
     use std::os::unix::fs::FileExt;
@@ -306,7 +358,39 @@ fn check_disks(target: &Path) -> Result {
     if cat(&target.join("data.img"), "/new/file.txt")? != b"data disk\n" {
         return Err("/new/file.txt missing on the data disk".into());
     }
-    println!("disks: e2fsck clean, written files intact");
+    let out = Command::new("e2fsck")
+        .arg("-fn")
+        .arg(target.join("ext4.img"))
+        .output()?;
+    if !out.status.success() {
+        return Err(format!("e2fsck ext4.img: {}", String::from_utf8_lossy(&out.stdout)).into());
+    }
+    // The FAT partition, from 1 MiB to the end.
+    let fat = target.join("fat.part");
+    fs::write(&fat, &fs::read(target.join("fat.img"))?[1 << 20..])?;
+    let out = Command::new("fsck.vfat").arg("-n").arg(&fat).output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "fsck.vfat: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    let mtype = |file: &str| -> Result<Vec<u8>> {
+        Ok(Command::new("mtype")
+            .arg("-i")
+            .arg(&fat)
+            .arg(format!("::{file}"))
+            .output()?
+            .stdout)
+    };
+    if mtype("/keep/Mixed Case.txt")? != b"fat data\n"
+        || mtype("/keep/Docs2/readme.md")? != b"docs\n"
+    {
+        return Err("files written to the FAT disk are missing".into());
+    }
+    println!("disks: e2fsck and fsck.vfat clean, written files intact");
     Ok(())
 }
 
@@ -339,6 +423,24 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
         ));
         q.args(["-device", &format!("virtio-blk-pci,drive=vd{i}")]);
     }
+    // FAT32 on a SATA disk (AHCI), ext4 on NVMe.
+    let disk = |name: &str, id: &str| {
+        let file = iso.with_file_name(name);
+        format!("file={},if=none,format=raw,id={id}", file.display())
+    };
+    q.args([
+        "-device",
+        "ahci,id=ahci0",
+        "-drive",
+        &disk("fat.img", "fatdisk"),
+    ]);
+    q.args(["-device", "ide-hd,drive=fatdisk,bus=ahci0.0"]);
+    q.args([
+        "-drive",
+        &disk("ext4.img", "nvmedisk"),
+        "-device",
+        "nvme,serial=rustos,drive=nvmedisk",
+    ]);
     if uefi {
         q.args(["-bios", OVMF]);
     }
