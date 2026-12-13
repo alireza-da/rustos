@@ -143,7 +143,11 @@ extern "C" fn kmain() -> ! {
         let cmdline = CMDLINE.response().map_or("", |r| r.cmdline());
         let words = || cmdline.split_ascii_whitespace();
         let arg = |key: &str| words().find_map(|w| w.strip_prefix(key)?.strip_prefix('='));
+        net::stack::init();
         drivers::probe();
+        if arg("ip") == Some("dhcp") {
+            net::stack::dhcp(3_000_000);
+        }
         let init = arg("init");
         let paths: &[&str] = match arg("root") {
             Some(root) => {

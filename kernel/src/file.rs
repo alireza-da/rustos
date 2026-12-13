@@ -235,7 +235,8 @@ impl OpenFile {
                     return Err(EBADF);
                 }
                 if node.positional() && !matches!(node.kind, Kind::Proc(_)) {
-                    let off = match *self.flags.lock() & O_APPEND {
+                    let append = *self.flags.lock() & O_APPEND; // not held across size()
+                    let off = match append {
                         0 => *self.offset.lock(),
                         _ => node.size(),
                     };

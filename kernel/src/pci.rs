@@ -121,10 +121,19 @@ impl Function {
     /// Routes the device's interrupts to `DEVICE_VECTOR` as MSI-X, else MSI. Returns
     /// whether it could.
     pub fn enable_msi(&self) -> bool {
+        self.msi(true)
+    }
+
+    /// Like `enable_msi`, but plain MSI only (for devices whose MSI-X needs more set up).
+    pub fn enable_msi_only(&self) -> bool {
+        self.msi(false)
+    }
+
+    fn msi(&self, msix: bool) -> bool {
         const MSIX: u8 = 0x11;
         const MSI: u8 = 0x05;
         let (addr, data) = hw::msi_message();
-        if let Some((_, off)) = self.caps().find(|c| c.0 == MSIX) {
+        if let Some((_, off)) = self.caps().find(|c| msix && c.0 == MSIX) {
             let control = self.read(off) >> 16;
             let entries = (control & 0x7FF) as usize + 1;
             let table = self.read(off + 4);

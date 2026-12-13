@@ -157,6 +157,41 @@ cmp /mnt/big.bin /bin/busybox
 ! touch /mnt/new 2>/dev/null
 umount /mnt
 echo "init: FAT32 and ext4 disks work"
+# Network: lo and three cards (virtio-net, e1000, e1000e) configured by ip=dhcp. Boot
+# waits for the first; QEMU's e1000 starts receiving 1s after it is enabled.
+for i in $(seq 1 30); do
+    test "$(route -n | grep -c 'UG .* eth')" = 3 && break
+    sleep 0.1
+done
+ifconfig
+route -n
+ifconfig lo | grep -q 'inet addr:127.0.0.1 '
+ifconfig lo | grep -q 'inet6 addr: ::1/128'
+ifconfig eth0 | grep -q 'inet addr:10.0.2.15 .*Mask:255.255.255.0'
+ifconfig eth1 | grep -q 'HWaddr 52:54:00:12:34:57'
+test "$(ifconfig | grep -c '^eth')" = 3
+route -n | grep -q '^0.0.0.0 *10.0.2.2 *0.0.0.0 *UG .* eth0$'
+route -n | grep -q '^10.0.3.0 *0.0.0.0 *255.255.255.0 *U .* eth1$'
+grep -q '^nameserver 10.0.' /etc/resolv.conf
+grep -q ' eth2:' /proc/net/dev
+# By hand, as ifconfig and route do it.
+ifconfig eth2 10.0.4.20 netmask 255.255.255.0
+ifconfig eth2 | grep -q 'inet addr:10.0.4.20 .*Mask:255.255.255.0'
+route del default gw 10.0.4.2
+! route -n | grep -q 'UG .* eth2$'
+route add default gw 10.0.4.2
+route -n | grep -q '^0.0.0.0 *10.0.4.2 .*UG .* eth2$'
+ifconfig eth2 down
+! ifconfig | grep -q '^eth2'
+ifconfig eth2 10.0.4.15 up
+ifconfig | grep -q '^eth2'
+nc -l -p 5555 > /dev/null &
+pid=$!
+sleep 0.2
+grep -q ':15B3 00000000:0000 0A ' /proc/net/tcp
+kill $pid
+wait $pid || true
+echo "init: network interfaces, routes and /proc/net work"
 # SMP: every CPU is visible, and busy processes spread over more than one.
 test "$(nproc)" = 4
 test "$(grep -c ^processor /proc/cpuinfo)" = 4
@@ -166,7 +201,11 @@ for i in 1 2 3 4; do
     pids="$pids $!"
 done
 sleep 0.5
-cpus=$(for pid in $pids; do cut -d ' ' -f 39 /proc/$pid/stat; done | sort -u | wc -l)
+# Several looks: under emulation one CPU can be starved at any single moment.
+cpus=$(for i in 1 2 3 4 5; do
+    for pid in $pids; do cut -d ' ' -f 39 /proc/$pid/stat; done
+    sleep 0.1
+done | sort -u | wc -l)
 kill $pids
 wait
 echo "init: $cpus CPUs ran 4 busy processes"

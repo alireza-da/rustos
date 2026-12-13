@@ -10,7 +10,7 @@ use core::fmt::Write;
 use crate::fs::{self, Inode, Kind, MOUNTS, S_IFDIR, S_IFLNK, S_IFREG};
 use crate::process::{self, Info};
 use crate::syscall::errno::ENOENT;
-use crate::{arch, mm};
+use crate::{arch, mm, net};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Node {
@@ -21,6 +21,9 @@ pub enum Node {
     Entry(u64, Entry),
     Fds(u64),
     Fd(u64, usize),
+    NetDir,
+    /// /proc/net/`net::proc::FILES[n]`.
+    Net(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,6 +86,8 @@ impl Node {
         match *self {
             Node::Root => 1,
             Node::SelfLink => 2,
+            Node::NetDir => 3,
+            Node::Net(n) => 48 + n as u64,
             Node::Global(g) => 16 + g as u64,
             Node::Pid(p) => p << 16 | 1,
             Node::Entry(p, e) => p << 16 | (2 + e as u64),
@@ -93,7 +98,7 @@ impl Node {
 
     fn mode(&self) -> u32 {
         match self {
-            Node::Root | Node::Pid(_) | Node::Fds(_) => S_IFDIR | 0o555,
+            Node::Root | Node::Pid(_) | Node::Fds(_) | Node::NetDir => S_IFDIR | 0o555,
             Node::SelfLink | Node::Fd(..) => S_IFLNK | 0o777,
             Node::Entry(_, Entry::Exe | Entry::Cwd | Entry::Root) => S_IFLNK | 0o777,
             _ => S_IFREG | 0o444,
@@ -103,6 +108,11 @@ impl Node {
     pub fn lookup(&self, fs: u32, name: &str) -> Result<Arc<Inode>, usize> {
         let found = match *self {
             Node::Root if name == "self" => Some(Node::SelfLink),
+            Node::Root if name == "net" => Some(Node::NetDir),
+            Node::NetDir => net::proc::FILES
+                .iter()
+                .position(|f| *f == name)
+                .map(Node::Net),
             Node::Root => match name.parse::<u64>() {
                 Ok(pid) => process::info(pid).map(|_| Node::Pid(pid)),
                 Err(_) => GLOBALS
@@ -133,7 +143,10 @@ impl Node {
                     .into_iter()
                     .map(|p| (p.to_string(), Node::Pid(p)));
                 globals
-                    .chain([("self".into(), Node::SelfLink)])
+                    .chain([
+                        ("self".into(), Node::SelfLink),
+                        ("net".into(), Node::NetDir),
+                    ])
                     .chain(pids)
                     .collect()
             }
@@ -141,6 +154,9 @@ impl Node {
                 .iter()
                 .map(|e| (e.0.to_string(), Node::Entry(p, e.1)))
                 .chain([("fd".into(), Node::Fds(p))])
+                .collect(),
+            Node::NetDir => (0..net::proc::FILES.len())
+                .map(|n| (net::proc::FILES[n].into(), Node::Net(n)))
                 .collect(),
             Node::Fds(p) => fds(p)
                 .into_iter()
@@ -168,6 +184,7 @@ impl Node {
     pub fn read(&self) -> Option<Vec<u8>> {
         let text = match *self {
             Node::Global(g) => global(g),
+            Node::Net(n) => net::proc::read(n),
             Node::Entry(_, Entry::Exe | Entry::Cwd | Entry::Root) => return None,
             Node::Entry(_, Entry::Mounts) => global(Global::Mounts),
             Node::Entry(pid, e) => {

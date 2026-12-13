@@ -36,6 +36,7 @@ fn main() {
     events(); // before threads(), which leaves a thread running that would take SIGUSR1
     #[cfg(target_arch = "x86_64")]
     unix_sockets();
+    inet_sockets();
     threads();
     println!("hello from Linux userspace: args={args:?}");
 }
@@ -366,6 +367,85 @@ fn unix_sockets() {
     passed.read_to_string(&mut s).unwrap();
     assert_eq!(s, "through");
     println!("hello: unix sockets: stream, datagram, seqpacket, peer credentials, fd passing");
+}
+
+/// TCP and UDP over IPv4 and IPv6 loopback: an echo, many clients at once, a refused
+/// connection, non-blocking accept, datagram addresses.
+fn inet_sockets() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+    for host in ["127.0.0.1", "::1"] {
+        let listener = TcpListener::bind((host, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_ne!(addr.port(), 0);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        listener.set_nonblocking(false).unwrap();
+
+        // 1 MiB each way through one connection.
+        let data: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let sent = data.clone();
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut r = s.try_clone().unwrap();
+            let echo = thread::spawn(move || {
+                let mut back = Vec::new();
+                r.read_to_end(&mut back).unwrap();
+                back
+            });
+            s.write_all(&sent).unwrap();
+            s.shutdown(Shutdown::Write).unwrap();
+            echo.join().unwrap()
+        });
+        let (mut conn, peer) = listener.accept().unwrap();
+        assert_eq!(peer.ip(), addr.ip());
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = conn.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            conn.write_all(&buf[..n]).unwrap();
+        }
+        drop(conn);
+        assert!(client.join().unwrap() == data, "echo over {host}");
+
+        // Many clients connecting at once.
+        let clients: Vec<_> = (0..16u8)
+            .map(|k| {
+                thread::spawn(move || TcpStream::connect(addr).unwrap().write_all(&[k]).unwrap())
+            })
+            .collect();
+        let mut seen = BTreeSet::new();
+        for _ in 0..16 {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut b = [0u8];
+            c.read_exact(&mut b).unwrap();
+            seen.insert(b[0]);
+        }
+        clients.into_iter().for_each(|c| c.join().unwrap());
+        assert_eq!(seen.len(), 16);
+        drop(listener);
+        let refused = TcpStream::connect(addr).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+
+        let a = UdpSocket::bind((host, 0)).unwrap();
+        let b = UdpSocket::bind((host, 0)).unwrap();
+        a.send_to(b"datagram", b.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 64];
+        let (n, from) = b.recv_from(&mut buf).unwrap();
+        assert_eq!(
+            (&buf[..n], from),
+            (&b"datagram"[..], a.local_addr().unwrap())
+        );
+        b.connect(a.local_addr().unwrap()).unwrap();
+        b.send(b"reply").unwrap();
+        assert_eq!(a.recv(&mut buf).unwrap(), 5);
+    }
+    println!(
+        "hello: tcp and udp over 127.0.0.1 and ::1: echo, 16 clients at once, refusal, datagrams"
+    );
 }
 
 fn cpu() -> usize {

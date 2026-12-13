@@ -8,6 +8,8 @@ use super::errno::*;
 use super::event::install;
 use super::{Result, copy_out, current, user_bytes};
 use crate::file::{Fd, O_NONBLOCK};
+use crate::net::ifreq;
+use crate::net::inet::{self, Inet, Proto};
 use crate::net::unix::{self, Unix};
 use crate::net::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_TRUNC, SOL_SOCKET, Socket};
 
@@ -39,7 +41,9 @@ fn with_socket<T>(
 ) -> core::result::Result<T, usize> {
     let file = current()?.lock().file(fd)?;
     let sock = file.stream().and_then(|s| s.socket()).ok_or(ENOTSOCK)?;
-    f(sock, *file.flags.lock() & O_NONBLOCK != 0)
+    // Read first: the flags lock masks interrupts and must not be held across `f`.
+    let nonblock = *file.flags.lock() & O_NONBLOCK != 0;
+    f(sock, nonblock)
 }
 
 fn check_flags(ty: usize) -> core::result::Result<(usize, usize), usize> {
@@ -52,8 +56,27 @@ pub fn socket(domain: usize, ty: usize, protocol: usize) -> Result {
     match domain {
         AF_UNIX if protocol != 0 => Err(EPROTONOSUPPORT),
         AF_UNIX => install(Unix::new(unix::Type::new(ty)?), flags),
-        // shortcut: IPv4 and IPv6 come with the TCP/IP stack.
-        AF_INET | AF_INET6 => Err(EAFNOSUPPORT),
+        AF_INET | AF_INET6 => {
+            const STREAM: usize = 1;
+            const DGRAM: usize = 2;
+            const RAW: usize = 3;
+            let v6 = domain == AF_INET6;
+            let icmp = if v6 {
+                inet::IPPROTO_ICMPV6
+            } else {
+                inet::IPPROTO_ICMP
+            };
+            let proto = match (ty, protocol) {
+                (STREAM, 0 | inet::IPPROTO_TCP) => Proto::Tcp,
+                (DGRAM, 0 | inet::IPPROTO_UDP) => Proto::Udp,
+                (DGRAM, p) if p == icmp => Proto::Icmp,
+                // shortcut: no raw sockets; ping falls back to an ICMP datagram socket.
+                (RAW, _) => return Err(EPERM),
+                (STREAM | DGRAM, _) => return Err(EPROTONOSUPPORT),
+                _ => return Err(ESOCKTNOSUPPORT),
+            };
+            install(Inet::new(v6, proto), flags)
+        }
         _ => Err(EAFNOSUPPORT),
     }
 }
@@ -338,4 +361,50 @@ pub fn recvmsg(fd: usize, msg: usize, flags: usize) -> Result {
     } else {
         got.len
     })
+}
+
+/// The SIOC* interface and route ioctls, on any socket.
+pub(super) fn ioctl(cmd: usize, arg: usize) -> Result {
+    match cmd {
+        ifreq::SIOCGIFCONF => {
+            // struct ifconf { int len; struct ifreq *buf; }
+            let conf = user_bytes(arg, 16)?;
+            let room = i32::from_le_bytes(conf[..4].try_into().unwrap()).max(0) as usize;
+            let buf = usize::from_le_bytes(conf[8..].try_into().unwrap());
+            let reqs = ifreq::ifconf();
+            let n = if buf == 0 {
+                reqs.len()
+            } else {
+                reqs.len().min(room / ifreq::IFREQ)
+            };
+            if buf != 0 {
+                copy_out(buf, &reqs[..n].concat())?;
+            }
+            copy_out(arg, &((n * ifreq::IFREQ) as i32).to_le_bytes())?;
+            Ok(0)
+        }
+        ifreq::SIOCADDRT | ifreq::SIOCDELRT => {
+            // struct rtentry: dst at 8, gateway at 24, genmask at 40, flags at 56, dev at 88.
+            let rt = user_bytes(arg, 120)?;
+            let dev = usize::from_le_bytes(rt[88..96].try_into().unwrap());
+            let dev = (dev != 0).then(|| super::user_str(dev, 16)).transpose()?;
+            ifreq::route(
+                cmd == ifreq::SIOCADDRT,
+                ifreq::ipv4_of(&rt[8..24]),
+                ifreq::ipv4_of(&rt[24..40]),
+                ifreq::ipv4_of(&rt[40..56]),
+                u16::from_le_bytes([rt[56], rt[57]]),
+                dev.as_deref(),
+            )?;
+            Ok(0)
+        }
+        _ if ifreq::is_ifreq(cmd) => {
+            let mut req: [u8; ifreq::IFREQ] = user_bytes(arg, ifreq::IFREQ)?.try_into().unwrap();
+            if ifreq::ifreq(cmd, &mut req)? {
+                copy_out(arg, &req)?;
+            }
+            Ok(0)
+        }
+        _ => Err(ENOTTY),
+    }
 }
