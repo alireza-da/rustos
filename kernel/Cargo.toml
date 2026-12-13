@@ -13,6 +13,19 @@ bench = false
 [dependencies]
 limine = "0.6.5"
 lock_api = "0.4"
+smoltcp = { version = "0.14.0", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "proto-dhcpv4",
+    "socket-tcp",
+    "socket-udp",
+    "socket-icmp",
+    "socket-dhcpv4",
+    "iface-max-addr-count-8",
+] }
 spin = "0.12.3"
 talc = "5.2.0"
 

@@ -58,6 +58,7 @@ pub mod errno {
     pub const ENOTEMPTY: usize = 39;
     pub const ELOOP: usize = 40;
     pub const ENOTSOCK: usize = 88;
+    pub const EDESTADDRREQ: usize = 89;
     pub const EMSGSIZE: usize = 90;
     pub const EPROTOTYPE: usize = 91;
     pub const ENOPROTOOPT: usize = 92;
@@ -66,9 +67,13 @@ pub mod errno {
     pub const EOPNOTSUPP: usize = 95;
     pub const EAFNOSUPPORT: usize = 97;
     pub const EADDRINUSE: usize = 98;
+    pub const EADDRNOTAVAIL: usize = 99;
+    pub const ENETUNREACH: usize = 101;
     pub const EISCONN: usize = 106;
     pub const ENOTCONN: usize = 107;
     pub const ECONNREFUSED: usize = 111;
+    pub const EALREADY: usize = 114;
+    pub const EINPROGRESS: usize = 115;
     pub const ETIMEDOUT: usize = 110;
     /// The filesystem is corrupted (Linux's EFSCORRUPTED).
     pub const EUCLEAN: usize = 117;
@@ -585,6 +590,9 @@ fn ioctl(fd: usize, cmd: usize, arg: usize) -> Result {
             *flags & !O_NONBLOCK
         };
         return Ok(0);
+    }
+    if file.stream().and_then(|s| s.socket()).is_some() {
+        return socket::ioctl(cmd, arg);
     }
     match file.inode().map(|n| &n.kind) {
         Some(Kind::Device(crate::fs::Device::Console)) => crate::tty::ioctl(

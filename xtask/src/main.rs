@@ -200,9 +200,11 @@ fn fresh_disks(iso: &Path) -> Result {
 fn root_tree(dir: &Path, root: &Path, hello: &Path, glibc_hello: &Path) -> Result {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let _ = fs::remove_dir_all(dir);
-    for d in ["bin", "sbin", "dev", "proc", "sys", "tmp", "mnt"] {
+    for d in ["bin", "sbin", "dev", "proc", "sys", "tmp", "mnt", "etc"] {
         fs::create_dir_all(dir.join(d))?;
     }
+    // The DNS servers DHCP learned, as Linux's ip=dhcp leaves them.
+    symlink("../proc/net/pnp", dir.join("etc/resolv.conf"))?;
     fs::set_permissions(dir.join("tmp"), fs::Permissions::from_mode(0o1777))?;
     fs::copy(root.join("rootfs/init"), dir.join("sbin/init"))?;
     fs::copy(BUSYBOX, dir.join("bin/busybox"))
@@ -441,6 +443,12 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
         "-device",
         "nvme,serial=rustos,drive=nvmedisk",
     ]);
+    // One card of each kind, each on its own QEMU user network (DHCP, DNS, NAT to the host);
+    // romfile= keeps the firmware from trying to boot from them.
+    for (i, card) in ["virtio-net-pci", "e1000", "e1000e"].iter().enumerate() {
+        q.args(["-netdev", &format!("user,id=n{i},net=10.0.{}.0/24", i + 2)]);
+        q.args(["-device", &format!("{card},netdev=n{i},romfile=")]);
+    }
     if uefi {
         q.args(["-bios", OVMF]);
     }
