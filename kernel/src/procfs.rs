@@ -249,7 +249,7 @@ fn global(g: Global) -> String {
             for name in ["sysfs", "tmpfs", "devtmpfs", "proc", "ramfs", "rootfs"] {
                 let _ = writeln!(s, "nodev\t{name}");
             }
-            for name in ["ext2", "ext3", "ext4"] {
+            for name in ["ext2", "ext3", "ext4", "vfat"] {
                 let _ = writeln!(s, "\t{name}");
             }
         }

@@ -129,6 +129,34 @@ mount -t ext2 /dev/vdb /mnt
 test "$(cat /mnt/new/file.txt)" = "data disk"
 umount /mnt
 echo "init: ext2 disks work"
+# FAT32 on a SATA disk: long names, case-insensitive lookup, a program run from it.
+mount -t vfat /dev/sda1 /mnt
+test "$(cat /mnt/hello.txt)" = "hello from fat"
+test "$(cat "/mnt/Long File Name.txt")" = "long name"
+test "$(cat /mnt/docs/README.MD)" = docs
+mkdir /mnt/keep
+echo "fat data" > "/mnt/keep/Mixed Case.txt"
+cp /bin/busybox /mnt/busybox
+test "$(/mnt/busybox echo from-fat)" = from-fat
+mv /mnt/Docs /mnt/keep/Docs2
+rm /mnt/busybox /mnt/hello.txt
+! ln -s x /mnt/link 2>/dev/null
+umount /mnt
+mount /dev/sda1 /mnt
+grep -q '^/dev/sda1 /mnt vfat rw ' /proc/mounts
+test "$(cat "/mnt/keep/Mixed Case.txt")" = "fat data"
+test "$(cat /mnt/keep/Docs2/readme.md)" = docs
+test ! -e /mnt/busybox
+umount /mnt
+# ext4 on NVMe: read-only, extents.
+mount /dev/nvme0n1 /mnt
+grep -q '^/dev/nvme0n1 /mnt ext4 ro ' /proc/mounts
+test "$(cat /mnt/hello.txt)" = "hello from ext4"
+cmp /mnt/big.bin /bin/busybox
+/mnt/bin/hello from-ext4
+! touch /mnt/new 2>/dev/null
+umount /mnt
+echo "init: FAT32 and ext4 disks work"
 # SMP: every CPU is visible, and busy processes spread over more than one.
 test "$(nproc)" = 4
 test "$(grep -c ^processor /proc/cpuinfo)" = 4

@@ -26,7 +26,6 @@ pub mod errno {
     pub const ESRCH: usize = 3;
     pub const EINTR: usize = 4;
     pub const EIO: usize = 5;
-    pub const ENXIO: usize = 6;
     pub const E2BIG: usize = 7;
     pub const ENOEXEC: usize = 8;
     pub const EBADF: usize = 9;

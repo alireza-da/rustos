@@ -25,6 +25,7 @@ mod cache;
 mod drivers;
 mod elf;
 mod ext2;
+mod fat;
 mod file;
 mod fs;
 mod futex;
