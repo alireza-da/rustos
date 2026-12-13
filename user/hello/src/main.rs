@@ -32,6 +32,8 @@ fn main() {
 
     #[cfg(target_arch = "x86_64")]
     memory();
+    #[cfg(target_arch = "x86_64")]
+    events(); // before threads(), which leaves a thread running that would take SIGUSR1
     threads();
     println!("hello from Linux userspace: args={args:?}");
 }
@@ -74,6 +76,168 @@ fn threads() {
         }
     });
     println!("hello: 4 threads ran on {cpus} of {parallel} CPUs");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+/// poll, select and epoll sleep until a pipe, eventfd, timerfd or signalfd is ready, or
+/// their timeout passes.
+#[cfg(target_arch = "x86_64")]
+fn events() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    const POLLIN: i16 = 1;
+    const CLOEXEC: usize = 0o2000000;
+    const NONBLOCK: usize = 0o4000;
+    const EAGAIN: isize = -11;
+    let fd = |r: isize, what: &str| -> usize {
+        assert!(r >= 0, "{what}: {r}");
+        r as usize
+    };
+    let read8 = |fd: usize| {
+        let mut v = 0u64;
+        let n = syscall3(0, fd, &raw mut v as usize, 8);
+        if n == 8 { Ok(v) } else { Err(n) }
+    };
+
+    // poll: times out on an empty pipe, then wakes when another thread writes.
+    let (r, mut w) = std::io::pipe().unwrap();
+    let mut p = PollFd {
+        fd: r.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    let start = Instant::now();
+    assert_eq!(syscall3(7, &raw mut p as usize, 1, 50), 0, "poll timeout");
+    assert!(
+        start.elapsed() >= Duration::from_millis(45),
+        "poll returned early"
+    );
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        w.write_all(b"x").unwrap();
+        w
+    });
+    assert_eq!(
+        syscall3(7, &raw mut p as usize, 1, usize::MAX),
+        1,
+        "poll wake"
+    );
+    assert_eq!(p.revents, POLLIN);
+    let _w = writer.join().unwrap();
+
+    // select with a zero timeout: the pipe is readable.
+    let mut set = [0u64; 16];
+    let n = r.as_raw_fd() as usize;
+    set[n / 64] |= 1 << (n % 64);
+    let zero = [0u64; 2];
+    assert_eq!(
+        syscall6(
+            23,
+            n + 1,
+            set.as_mut_ptr() as usize,
+            0,
+            0,
+            zero.as_ptr() as usize,
+            0
+        ),
+        1,
+        "select"
+    );
+    assert_eq!(set[n / 64], 1 << (n % 64));
+
+    // epoll over an eventfd written by another thread and a 60 ms timerfd.
+    let ep = fd(syscall3(291, CLOEXEC, 0, 0), "epoll_create1");
+    let efd = fd(syscall3(290, 0, CLOEXEC | NONBLOCK, 0), "eventfd2");
+    let tfd = fd(syscall3(283, 1, CLOEXEC, 0), "timerfd_create");
+    for (f, data) in [(efd, 1), (tfd, 2)] {
+        let ev = EpollEvent {
+            events: POLLIN as u32,
+            data,
+        };
+        assert_eq!(
+            syscall6(233, ep, 1, f, &raw const ev as usize, 0, 0),
+            0,
+            "epoll_ctl"
+        );
+    }
+    let spec = [0i64, 0, 0, 60_000_000]; // no interval, first expiry in 60 ms
+    assert_eq!(
+        syscall6(286, tfd, 0, spec.as_ptr() as usize, 0, 0, 0),
+        0,
+        "timerfd_settime"
+    );
+    let start = Instant::now();
+    let poster = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        syscall3(1, efd, &3u64 as *const u64 as usize, 8)
+    });
+    let mut evs = [EpollEvent { events: 0, data: 0 }; 4];
+    let mut wait = || {
+        let n = syscall6(232, ep, evs.as_mut_ptr() as usize, 4, 1000, 0, 0);
+        assert_eq!(n, 1, "epoll_wait");
+        evs[0].data
+    };
+    assert_eq!(wait(), 1, "eventfd first");
+    assert_eq!(poster.join().unwrap(), 8);
+    assert_eq!(read8(efd), Ok(3));
+    assert_eq!(read8(efd), Err(EAGAIN));
+    assert_eq!(wait(), 2, "then the timer");
+    assert!(
+        start.elapsed() >= Duration::from_millis(55),
+        "timer fired early"
+    );
+    assert_eq!(read8(tfd), Ok(1));
+
+    // signalfd: a blocked SIGUSR1 is read as data instead of being delivered.
+    const SIGUSR1: usize = 10;
+    let mask: u64 = 1 << (SIGUSR1 - 1);
+    let mask_ptr = &raw const mask as usize;
+    assert_eq!(syscall6(14, 0, mask_ptr, 0, 8, 0, 0), 0, "block SIGUSR1");
+    let sfd = fd(
+        syscall6(289, usize::MAX, mask_ptr, 8, CLOEXEC, 0, 0),
+        "signalfd4",
+    );
+    let (pid, tid) = (
+        syscall3(39, 0, 0, 0) as usize,
+        syscall3(186, 0, 0, 0) as usize,
+    );
+    assert_eq!(syscall3(234, pid, tid, SIGUSR1), 0, "tgkill");
+    let mut p = PollFd {
+        fd: sfd as i32,
+        events: POLLIN,
+        revents: 0,
+    };
+    assert_eq!(
+        syscall3(7, &raw mut p as usize, 1, 1000),
+        1,
+        "poll signalfd"
+    );
+    let mut info = [0u8; 128];
+    assert_eq!(syscall3(0, sfd, info.as_mut_ptr() as usize, 128), 128);
+    assert_eq!(
+        u32::from_le_bytes(info[..4].try_into().unwrap()),
+        SIGUSR1 as u32
+    );
+    assert_eq!(syscall6(14, 1, mask_ptr, 0, 8, 0, 0), 0, "unblock SIGUSR1");
+    for f in [ep, efd, tfd, sfd] {
+        syscall3(3, f, 0, 0);
+    }
+    println!("hello: poll, select, epoll, eventfd, timerfd and signalfd wait and wake");
 }
 
 fn cpu() -> usize {

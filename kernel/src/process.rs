@@ -390,63 +390,56 @@ pub fn wait(parent: u64, pid: isize, options: usize) -> Result<(u64, i32), usize
     const WNOHANG: usize = 1;
     const WUNTRACED: usize = 2;
     const WCONTINUED: usize = 8;
-    loop {
-        {
-            let mut table = TABLE.lock();
-            let my_group = table.get(&parent).map_or(0, |e| e.pgid);
-            let mut any = false;
-            let mut found = None;
-            for (&id, e) in table.iter_mut() {
-                let selected = e.ppid == parent
-                    && match pid {
-                        p if p > 0 => id == p as u64,
-                        0 => e.pgid == my_group,
-                        -1 => true,
-                        p => e.pgid == p.unsigned_abs() as u64,
-                    };
-                if !selected {
-                    continue;
-                }
-                any = true;
-                found = match e.state {
-                    State::Zombie(status) => Some((id, status, true)),
-                    State::Stopped {
-                        sig,
-                        reported: false,
-                    } if options & WUNTRACED != 0 => {
-                        e.state = State::Stopped {
-                            sig,
-                            reported: true,
-                        };
-                        Some((id, sig << 8 | 0x7f, false))
-                    }
-                    State::Continued { reported: false } if options & WCONTINUED != 0 => {
-                        e.state = State::Continued { reported: true };
-                        Some((id, 0xffff, false))
-                    }
-                    _ => continue,
+    let found = crate::wait::until_some(None, true, || {
+        let mut table = TABLE.lock();
+        let my_group = table.get(&parent).map_or(0, |e| e.pgid);
+        let mut any = false;
+        let mut found = None;
+        for (&id, e) in table.iter_mut() {
+            let selected = e.ppid == parent
+                && match pid {
+                    p if p > 0 => id == p as u64,
+                    0 => e.pgid == my_group,
+                    -1 => true,
+                    p => e.pgid == p.unsigned_abs() as u64,
                 };
-                break;
+            if !selected {
+                continue;
             }
-            if let Some((id, status, reap)) = found {
-                if reap {
-                    table.remove(&id);
+            any = true;
+            found = match e.state {
+                State::Zombie(status) => Some((id, status, true)),
+                State::Stopped {
+                    sig,
+                    reported: false,
+                } if options & WUNTRACED != 0 => {
+                    e.state = State::Stopped {
+                        sig,
+                        reported: true,
+                    };
+                    Some((id, sig << 8 | 0x7f, false))
                 }
-                return Ok((id, status));
-            }
-            if !any {
-                return Err(ECHILD);
-            }
-            if options & WNOHANG != 0 {
-                return Ok((0, 0));
-            }
+                State::Continued { reported: false } if options & WCONTINUED != 0 => {
+                    e.state = State::Continued { reported: true };
+                    Some((id, 0xffff, false))
+                }
+                _ => continue,
+            };
+            break;
         }
-        if signal::interrupted() {
-            return Err(ERESTARTSYS);
+        if let Some((id, status, reap)) = found {
+            if reap {
+                table.remove(&id);
+            }
+            return Some(Ok((id, status)));
         }
-        // shortcut: polls by yielding; add a wait queue woken on child exit.
-        sched::yield_now();
-    }
+        if !any {
+            return Some(Err(ECHILD));
+        }
+        (options & WNOHANG != 0).then_some(Ok((0, 0)))
+    });
+    // Children's changes reach the parent as SIGCHLD, which wakes it even when ignored.
+    found.unwrap_or(Err(ERESTARTSYS))
 }
 
 /// Ends the whole process with wait status `status` (exit_group, fatal signals): every

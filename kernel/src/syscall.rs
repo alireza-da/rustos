@@ -17,6 +17,7 @@ use crate::sync::ProcessMutex;
 use crate::vm::{Area, FileData, Mm, Source};
 use crate::{mm, sched, signal};
 
+mod event;
 mod vfs;
 
 /// errno values (include/uapi/asm-generic/errno-base.h and errno.h).
@@ -161,7 +162,25 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::FACCESSAT | nr::FACCESSAT2 => access(a[0], a[1], a[2]),
         nr::READLINK => readlinkat(cwd, a[0], a[1], a[2]),
         nr::READLINKAT => readlinkat(a[0], a[1], a[2], a[3]),
-        nr::POLL => poll(a[0], a[1]),
+        nr::POLL => event::poll(a[0], a[1], event::ms_deadline(a[2]), None),
+        nr::PPOLL => event::ppoll(a[0], a[1], a[2], a[3], a[4]),
+        nr::SELECT => event::select_timeval(a[0], [a[1], a[2], a[3]], a[4]),
+        nr::PSELECT6 => event::pselect6(a[0], [a[1], a[2], a[3]], a[4], a[5]),
+        nr::EPOLL_CREATE if a[0] as i32 <= 0 => Err(EINVAL),
+        nr::EPOLL_CREATE => event::epoll_create(0),
+        nr::EPOLL_CREATE1 => event::epoll_create(a[0]),
+        nr::EPOLL_CTL => event::epoll_ctl(a[0], a[1], a[2], a[3]),
+        nr::EPOLL_WAIT => event::epoll_wait(a[0], a[1], a[2], event::ms_deadline(a[3]), None),
+        nr::EPOLL_PWAIT => event::sigmask(a[4], a[5])
+            .and_then(|m| event::epoll_wait(a[0], a[1], a[2], event::ms_deadline(a[3]), m)),
+        nr::EPOLL_PWAIT2 => event::epoll_pwait2(a[0], a[1], a[2], a[3], a[4], a[5]),
+        nr::EVENTFD => event::eventfd(a[0], 0),
+        nr::EVENTFD2 => event::eventfd(a[0], a[1]),
+        nr::TIMERFD_CREATE => event::timerfd_create(a[0], a[1]),
+        nr::TIMERFD_SETTIME => event::timerfd_settime(a[0], a[1], a[2], a[3]),
+        nr::TIMERFD_GETTIME => event::timerfd_gettime(a[0], a[1]),
+        nr::SIGNALFD => event::signalfd(a[0], a[1], a[2], 0),
+        nr::SIGNALFD4 => event::signalfd(a[0], a[1], a[2], a[3]),
         nr::IOCTL => ioctl(a[0], a[1], a[2]),
         nr::BRK => Ok(brk(a[0])),
         nr::MMAP => mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
@@ -572,7 +591,6 @@ fn pwrite(fd: usize, buf: usize, len: usize, offset: usize) -> Result {
 }
 
 /// nanosleep and clock_nanosleep (TIMER_ABSTIME: `req` is a deadline on `clock`).
-// shortcut: sleeps by yielding; add timer-driven wakeups.
 fn nanosleep(clock: usize, flags: usize, req: usize, rem: usize) -> Result {
     const CLOCK_REALTIME: usize = 0;
     const TIMER_ABSTIME: usize = 1;
@@ -610,7 +628,9 @@ fn nanosleep(clock: usize, flags: usize, req: usize, rem: usize) -> Result {
             }
             return Err(EINTR);
         }
-        sched::yield_now();
+        // The deadline on the monotonic clock the scheduler's timers use.
+        let wake_at = arch::now_us() + (deadline - now().min(deadline));
+        let _ = crate::wait::until(Some(wake_at), true, || now() >= deadline);
     }
     Ok(0)
 }
@@ -777,34 +797,6 @@ fn readlinkat(dirfd: usize, path: usize, buf: usize, size: usize) -> Result {
     let n = target.len().min(size);
     copy_out(buf, &target.as_bytes()[..n])?;
     Ok(n)
-}
-
-/// Reports every open fd as ready for what was asked.
-// shortcut: no waiting for events; add wait queues to pipes and the console.
-fn poll(fds: usize, count: usize) -> Result {
-    const POLLNVAL: i16 = 0x20;
-    if count > MAX_FDS {
-        return Err(EINVAL);
-    }
-    let mut pfds = user_bytes(fds, count * 8)?;
-    let p = current()?;
-    let p = p.lock();
-    let mut ready = 0;
-    // struct pollfd: fd (i32), events (i16), revents (i16).
-    for pfd in pfds.as_chunks_mut::<8>().0 {
-        let fd = i32::from_le_bytes(pfd[..4].try_into().unwrap());
-        let events = i16::from_le_bytes(pfd[4..6].try_into().unwrap());
-        let revents = match usize::try_from(fd) {
-            Ok(fd) if p.file(fd).is_ok() => events,
-            Ok(_) => POLLNVAL,
-            Err(_) => 0, // negative fds are skipped
-        };
-        ready += usize::from(revents != 0);
-        pfd[6..].copy_from_slice(&revents.to_le_bytes());
-    }
-    drop(p);
-    copy_out(fds, &pfds)?;
-    Ok(ready)
 }
 
 fn sigaltstack(old: usize) -> Result {

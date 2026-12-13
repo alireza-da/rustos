@@ -3,7 +3,6 @@
 //!
 //! A futex is named by its address space and user address, so only threads sharing memory
 //! (one process) can use it; processes share no memory here yet.
-// shortcut: waiters poll by yielding; a wait queue would let them sleep.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -12,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{EAGAIN, EINTR, EINVAL, ENOSYS, ERESTARTSYS, ETIMEDOUT};
 use crate::syscall::user_bytes;
-use crate::{arch, sched, signal};
+use crate::{arch, sched, signal, wait};
 
 struct Waiter {
     root: u64,
@@ -20,6 +19,8 @@ struct Waiter {
     addr: AtomicUsize,
     bitset: u32,
     woken: AtomicBool,
+    /// The waiting thread.
+    tid: u64,
 }
 
 /// Every waiting thread, oldest first.
@@ -113,6 +114,7 @@ fn wait(root: u64, addr: usize, val: u32, deadline: Option<u64>, bitset: u32) ->
         addr: AtomicUsize::new(addr),
         bitset,
         woken: AtomicBool::new(false),
+        tid: sched::current_id(),
     });
     loop {
         {
@@ -148,7 +150,7 @@ fn wait(root: u64, addr: usize, val: u32, deadline: Option<u64>, bitset: u32) ->
                 (false, None) => ERESTARTSYS,
             });
         }
-        sched::yield_now();
+        let _ = wait::until(deadline, true, || me.woken.load(SeqCst));
     }
 }
 
@@ -161,6 +163,7 @@ pub fn wake(root: u64, addr: usize, n: usize, bitset: u32) -> usize {
             woken < n && w.root == root && w.addr.load(SeqCst) == addr && w.bitset & bitset != 0;
         if hit {
             w.woken.store(true, SeqCst);
+            sched::wake(w.tid);
             woken += 1;
         }
         !hit

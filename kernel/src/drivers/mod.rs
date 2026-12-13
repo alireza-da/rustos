@@ -5,7 +5,8 @@ mod nvme;
 mod virtio_blk;
 
 use crate::syscall::errno::EIO;
-use crate::{arch, pci, sched};
+use crate::wait::WaitQueue;
+use crate::{arch, pci};
 
 /// Finds and starts every supported device.
 pub fn probe() {
@@ -16,16 +17,25 @@ pub fn probe() {
     }
 }
 
-/// Waits for `done` (a device completion): lets other threads run meanwhile, and gives up
-/// with EIO after 10 seconds.
-// shortcut: polls instead of sleeping until the device's interrupt.
+/// Threads waiting for a device: every device interrupt wakes them.
+static IRQ: WaitQueue = WaitQueue::new();
+
+/// A device interrupt (MSI) arrived.
+pub fn interrupt() {
+    IRQ.wake_all();
+}
+
+/// Sleeps until `done` (a device completion), woken by the device's interrupt, and gives
+/// up with EIO after 10 seconds. Checks every millisecond too, for devices whose
+/// interrupts don't arrive.
 fn wait(mut done: impl FnMut() -> bool) -> Result<(), usize> {
-    let start = arch::now_us();
-    while !done() {
-        if arch::now_us() - start > 10_000_000 {
-            return Err(EIO);
+    let end = arch::now_us() + 10_000_000;
+    loop {
+        let tick = (arch::now_us() + 1000).min(end);
+        match crate::wait::wait(&[&IRQ], Some(tick), false, || done().then_some(())) {
+            Ok(()) => return Ok(()),
+            Err(_) if arch::now_us() >= end => return Err(EIO),
+            Err(_) => {}
         }
-        sched::yield_now();
     }
-    Ok(())
 }
