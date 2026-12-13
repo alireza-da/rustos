@@ -47,7 +47,8 @@ fn usize_at(data: &[u8], off: usize) -> Option<usize> {
     bytes(data, off).map(|b| u64::from_le_bytes(b) as usize)
 }
 
-pub fn parse(data: &[u8]) -> Result<Elf, &'static str> {
+/// Parses the headers at the start (`data`) of an ELF file of `file_len` bytes.
+pub fn parse(data: &[u8], file_len: usize) -> Result<Elf, &'static str> {
     const TRUNCATED: &str = "truncated ELF file";
     if data.get(..4) != Some(b"\x7fELF") {
         return Err("not an ELF file");
@@ -84,7 +85,7 @@ pub fn parse(data: &[u8]) -> Result<Elf, &'static str> {
             let in_file = p
                 .offset
                 .checked_add(p.filesz)
-                .is_some_and(|end| end <= data.len());
+                .is_some_and(|end| end <= file_len);
             if !in_file || p.filesz > p.memsz {
                 return Err("ELF segment out of bounds");
             }

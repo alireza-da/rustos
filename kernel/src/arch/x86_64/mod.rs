@@ -4,6 +4,7 @@ mod cpu;
 mod gdt;
 mod idt;
 mod paging;
+pub mod pci;
 mod signal;
 mod syscall;
 
@@ -49,6 +50,20 @@ unsafe fn outw(port: u16, val: u16) {
     unsafe {
         asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags))
     }
+}
+
+unsafe fn outl(port: u16, val: u32) {
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags))
+    }
+}
+
+unsafe fn inl(port: u16) -> u32 {
+    let val;
+    unsafe {
+        asm!("in eax, dx", out("eax") val, in("dx") port, options(nomem, nostack, preserves_flags))
+    }
+    val
 }
 
 unsafe fn inb(port: u16) -> u8 {

@@ -65,6 +65,10 @@ unsafe impl RawMutex for RawIrqSpinlock {
 /// holding it. Release it before calling into the filesystem.
 pub type ProcessMutex<T> = lock_api::Mutex<RawProcessLock, T>;
 
+/// The same lock for state guarded across device I/O (filesystems, drivers, the page
+/// cache): interrupts stay on while held, and waiters yield to other threads.
+pub type Lock<T> = ProcessMutex<T>;
+
 pub struct RawProcessLock {
     locked: AtomicBool,
     /// Thread id of the holder, or NO_OWNER. Only the holder stores its own id.
@@ -95,8 +99,14 @@ unsafe impl RawMutex for RawProcessLock {
             self.owner.load(Relaxed) != me,
             "deadlock: thread {me} locked a process it already holds"
         );
+        let mut spins = 0u32;
         while !self.acquire() {
-            spin_loop();
+            spins += 1;
+            if spins > 100 && arch::irqs_enabled() {
+                sched::yield_now(); // the holder may be waiting for a disk
+            } else {
+                spin_loop();
+            }
         }
         self.owner.store(me, Relaxed);
     }

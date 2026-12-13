@@ -61,6 +61,18 @@ fn table(sig: &[u8; 4]) -> Option<&'static [u8]> {
         .find(|t| &t[..4] == sig)
 }
 
+/// PCI segment 0's memory-mapped configuration space (MCFG): base, first and last bus.
+// shortcut: segment 0 only; other segments exist only on large multi-socket servers.
+pub fn mcfg() -> Option<(u64, u8, u8)> {
+    let t = table(b"MCFG")?;
+    t.get(44..)?
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .find(|e| u16::from_le_bytes([e[8], e[9]]) == 0)
+        .map(|e| (u64_at(e, 0), e[10], e[11]))
+}
+
 /// SLP_TYPa and SLP_TYPb for the S5 (soft off) state: the `\_S5` package in the DSDT.
 fn s5(dsdt: &[u8]) -> Option<(u16, u16)> {
     let aml = &dsdt[36..];

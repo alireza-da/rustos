@@ -6,7 +6,9 @@ extern crate alloc;
 
 use core::fmt::{self, Write};
 
-use limine::request::{BootloaderInfoRequest, BootloaderPerformanceRequest, ModulesRequest};
+use limine::request::{
+    BootloaderInfoRequest, BootloaderPerformanceRequest, ExecutableCmdlineRequest, ModulesRequest,
+};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 // Defined before the modules so every module can use it. Holds the lock for the whole line.
@@ -18,12 +20,17 @@ macro_rules! println {
 }
 
 mod arch;
+mod block;
+mod cache;
+mod drivers;
 mod elf;
+mod ext2;
 mod file;
 mod fs;
 mod futex;
 mod heap;
 mod mm;
+mod pci;
 mod process;
 mod procfs;
 mod sched;
@@ -55,6 +62,11 @@ static BOOT_PERF: BootloaderPerformanceRequest = BootloaderPerformanceRequest::n
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MODULES: ModulesRequest = ModulesRequest::new();
+
+/// Kernel arguments, as on Linux: root=, rootfstype=, ro, rw, init=.
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -125,14 +137,36 @@ extern "C" fn kmain() -> ! {
         #[cfg(debug_assertions)]
         selftest::run();
         println!("kernel: init done in {} us", arch::now_us() - t0);
-        let initramfs = MODULES
-            .response()
-            .and_then(|r| r.modules().first().copied());
-        fs::unpack_initramfs(initramfs.expect("no initramfs (Limine module)").data());
+        let cmdline = CMDLINE.response().map_or("", |r| r.cmdline());
+        let words = || cmdline.split_ascii_whitespace();
+        let arg = |key: &str| words().find_map(|w| w.strip_prefix(key)?.strip_prefix('='));
+        drivers::probe();
+        let init = arg("init");
+        let paths: &[&str] = match arg("root") {
+            Some(root) => {
+                let read_only = words().any(|w| w == "ro");
+                if let Err(e) =
+                    fs::mount_root_disk(root, arg("rootfstype").unwrap_or(""), read_only)
+                {
+                    panic!("VFS: cannot mount root fs on {root}: errno {e}");
+                }
+                &["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"]
+            }
+            None => {
+                let initramfs = MODULES
+                    .response()
+                    .and_then(|r| r.modules().first().copied());
+                fs::unpack_initramfs(initramfs.expect("no root= and no initramfs").data());
+                &["/init"]
+            }
+        };
         fs::mount_dev();
         // Like Linux, this thread becomes PID 1, and failing to start it is fatal.
-        let errno = process::start_init("/init", &["HOME=/", "TERM=linux"]);
-        panic!("cannot run /init: errno {errno}");
+        let errno = match init {
+            Some(init) => process::start_init(&[init], &["HOME=/", "TERM=linux"]),
+            None => process::start_init(paths, &["HOME=/", "TERM=linux"]),
+        };
+        panic!("no working init found: errno {errno}");
     });
     idle()
 }

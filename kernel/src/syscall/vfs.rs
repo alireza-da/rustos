@@ -1,7 +1,7 @@
 //! System calls that create, change and remove files, and mount filesystems.
 
 use super::*;
-use crate::fs::{Bytes, Inode};
+use crate::fs::{Inode, S_IFLNK};
 
 const AT_REMOVEDIR: usize = 0x200;
 const AT_SYMLINK_FOLLOW: usize = 0x400;
@@ -43,9 +43,7 @@ pub(super) fn openat(dirfd: usize, path: usize, flags: usize, mode: usize) -> Re
         Err(ENOENT) if flags & O_CREAT != 0 => {
             let (dir, name) = fs::resolve_parent(&base, &path)?;
             let perm = mode as u32 & 0o7777 & !umask()?;
-            let node = fs::new_file(dir.fs, perm, Bytes::Static(&[]));
-            dir.add(&name, node.clone())?;
-            node
+            dir.create(&name, S_IFREG | perm, "")?
         }
         Ok(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return Err(EEXIST),
         r => r?,
@@ -59,10 +57,10 @@ pub(super) fn openat(dirfd: usize, path: usize, flags: usize, mode: usize) -> Re
         return Err(ENOTDIR);
     }
     match node.kind {
-        Kind::Symlink(_) => return Err(ELOOP), // O_NOFOLLOW on a symlink
+        _ if node.mode() & S_IFMT == S_IFLNK => return Err(ELOOP), // O_NOFOLLOW on a symlink
         Kind::Proc(_) if writing => return Err(EACCES),
-        Kind::File(_) if flags & O_TRUNC != 0 => {
-            crate::file::truncate(&node, 0)?;
+        _ if flags & O_TRUNC != 0 && node.is_regular() => {
+            node.truncate(0)?;
         }
         _ => {}
     }
@@ -75,8 +73,8 @@ pub(super) fn openat(dirfd: usize, path: usize, flags: usize, mode: usize) -> Re
 
 pub(super) fn mkdirat(dirfd: usize, path: usize, mode: usize) -> Result {
     let (dir, name) = parent_at(dirfd, path)?;
-    let node = fs::new_dir(dir.fs, mode as u32 & 0o7777 & !umask()?);
-    dir.add(&name, node).map(|_| 0)
+    let perm = mode as u32 & 0o7777 & !umask()?;
+    dir.create(&name, S_IFDIR | perm, "").map(|_| 0)
 }
 
 pub(super) fn unlinkat(dirfd: usize, path: usize, flags: usize) -> Result {
@@ -102,18 +100,7 @@ pub(super) fn linkat(odir: usize, old: usize, ndir: usize, new: usize, flags: us
     };
     let node = inode_at(odir, &old, flags & AT_EMPTY_PATH | follow)?;
     let (dir, name) = parent_at(ndir, new)?;
-    if node.is_dir() {
-        return Err(EPERM);
-    }
-    if node.fs != dir.fs {
-        return Err(EXDEV);
-    }
-    dir.add(&name, node.clone())?;
-    node.update(|m| {
-        m.nlink += 1;
-        m.ctime = fs::now_ns();
-    });
-    Ok(0)
+    dir.link(&name, &node).map(|_| 0)
 }
 
 pub(super) fn symlinkat(target: usize, dirfd: usize, path: usize) -> Result {
@@ -122,7 +109,7 @@ pub(super) fn symlinkat(target: usize, dirfd: usize, path: usize) -> Result {
         return Err(ENOENT);
     }
     let (dir, name) = parent_at(dirfd, path)?;
-    dir.add(&name, fs::new_symlink(dir.fs, &target)).map(|_| 0)
+    dir.create(&name, S_IFLNK | 0o777, &target).map(|_| 0)
 }
 
 pub(super) fn truncate(path: usize, len: usize) -> Result {
@@ -130,8 +117,7 @@ pub(super) fn truncate(path: usize, len: usize) -> Result {
         return Err(EINVAL);
     }
     let path = user_path(path)?;
-    let node = inode_at(AT_FDCWD as usize, &path, 0)?;
-    crate::file::truncate(&node, len)
+    inode_at(AT_FDCWD as usize, &path, 0)?.truncate(len)
 }
 
 pub(super) fn ftruncate(fd: usize, len: usize) -> Result {
@@ -147,7 +133,7 @@ pub(super) fn chmod(dirfd: usize, path: usize, mode: usize, flags: usize) -> Res
     node.update(|m| {
         m.mode = m.mode & S_IFMT | mode as u32 & 0o7777;
         m.ctime = fs::now_ns();
-    });
+    })?;
     Ok(0)
 }
 
@@ -162,7 +148,7 @@ pub(super) fn chown(dirfd: usize, path: usize, uid: usize, gid: usize, flags: us
             m.gid = gid as u32;
         }
         m.ctime = fs::now_ns();
-    });
+    })?;
     Ok(0)
 }
 
@@ -205,7 +191,7 @@ pub(super) fn utimensat(dirfd: usize, path: usize, times: usize, flags: usize) -
             m.atime = t[0].unwrap_or(m.atime);
             m.mtime = t[1].unwrap_or(m.mtime);
             m.ctime = now;
-        });
+        })?;
     }
     Ok(0)
 }
@@ -282,7 +268,8 @@ pub(super) fn mount(source: usize, target: usize, fstype: usize, flags: usize) -
         0 => String::new(),
         _ => user_str(fstype, 256)?,
     };
-    fs::mount(&source, point, path, &fstype, bind).map(|_| 0)
+    const MS_RDONLY: usize = 1;
+    fs::mount(&source, point, path, &fstype, bind, flags & MS_RDONLY != 0).map(|_| 0)
 }
 
 // shortcut: unmounting never fails with EBUSY; open files keep the old tree alive.
@@ -299,6 +286,26 @@ pub(super) fn statfs(path: Option<usize>, fd: Option<usize>, buf: usize) -> Resu
         (_, Some(fd)) => node_at(fd, "", AT_EMPTY_PATH)?,
         _ => unreachable!(),
     };
+    if let Some(Kind::Disk(d)) = node.as_ref().map(|n| &n.kind) {
+        let st = d.sb.driver.statfs();
+        let mut s = [0u8; 120];
+        let ro = u64::from(d.sb.driver.read_only()); // ST_RDONLY
+        for (i, v) in [
+            (0, st.magic),
+            (8, st.block_size),
+            (16, st.blocks),
+            (24, st.free),
+            (32, st.free),
+            (40, st.files),
+            (48, st.free_files),
+            (64, st.name_max),
+            (72, st.block_size),
+            (80, ro),
+        ] {
+            s[i..i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        return copy_out(buf, &s);
+    }
     let fstype = node.map_or("pipefs", |n| fs::fstype(n.fs));
     let magic: u64 = match fstype {
         "tmpfs" | "devtmpfs" => 0x0102_1994,

@@ -10,6 +10,8 @@ use super::{cpu, map_phys, outb, rdtsc};
 
 pub const PIC_BASE: u8 = 0x20;
 pub const TIMER_VECTOR: u8 = 0x30;
+/// Every device interrupt (MSI): it only wakes the CPU, as drivers poll for completions.
+pub const DEVICE_VECTOR: u8 = 0x40;
 /// Stops a CPU for good (another CPU panicked).
 pub const HALT_VECTOR: u8 = 0xF0;
 /// Drops this CPU's cached user translations (see `paging::flush_tlb`).

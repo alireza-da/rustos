@@ -14,7 +14,7 @@ use crate::file::{Fd, O_NONBLOCK, OpenFile, Target};
 use crate::fs::{self, Kind, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::process::{self, MAX_FDS, PAGE, Process, Task};
 use crate::sync::ProcessMutex;
-use crate::vm::{Area, FileData, Mm};
+use crate::vm::{Area, FileData, Mm, Source};
 use crate::{mm, sched, signal};
 
 mod vfs;
@@ -25,6 +25,8 @@ pub mod errno {
     pub const ENOENT: usize = 2;
     pub const ESRCH: usize = 3;
     pub const EINTR: usize = 4;
+    pub const EIO: usize = 5;
+    pub const ENXIO: usize = 6;
     pub const E2BIG: usize = 7;
     pub const ENOEXEC: usize = 8;
     pub const EBADF: usize = 9;
@@ -33,6 +35,7 @@ pub mod errno {
     pub const ENOMEM: usize = 12;
     pub const EACCES: usize = 13;
     pub const EFAULT: usize = 14;
+    pub const ENOTBLK: usize = 15;
     pub const EBUSY: usize = 16;
     pub const EEXIST: usize = 17;
     pub const EXDEV: usize = 18;
@@ -42,8 +45,11 @@ pub mod errno {
     pub const EINVAL: usize = 22;
     pub const EMFILE: usize = 24;
     pub const ENOTTY: usize = 25;
+    pub const EFBIG: usize = 27;
     pub const ENOSPC: usize = 28;
     pub const ESPIPE: usize = 29;
+    pub const EROFS: usize = 30;
+    pub const EMLINK: usize = 31;
     pub const EPIPE: usize = 32;
     pub const ERANGE: usize = 34;
     pub const ENAMETOOLONG: usize = 36;
@@ -51,6 +57,8 @@ pub mod errno {
     pub const ENOTEMPTY: usize = 39;
     pub const ELOOP: usize = 40;
     pub const ETIMEDOUT: usize = 110;
+    /// The filesystem is corrupted (Linux's EFSCORRUPTED).
+    pub const EUCLEAN: usize = 117;
     /// Kernel-internal (never seen by programs): restart the call after a signal unless its
     /// handler lacks SA_RESTART, in which case the call fails with EINTR.
     pub const ERESTARTSYS: usize = 512;
@@ -128,8 +136,12 @@ pub fn dispatch(n: usize, a: [usize; 6], regs: &mut UserRegs) -> isize {
         nr::FCHOWNAT => vfs::chown(a[0], a[1], a[2], a[3], a[4]),
         nr::UTIMENSAT => vfs::utimensat(a[0], a[1], a[2], a[3]),
         // shortcut: everything is in memory, so there is nothing to flush.
-        nr::FSYNC | nr::FDATASYNC | nr::SYNCFS => with_file(a[0], |_| Ok(0)),
-        nr::SYNC => Ok(0),
+        nr::FSYNC | nr::FDATASYNC => with_file(a[0], |f| f.inode().map_or(Ok(0), |n| n.sync())),
+        nr::SYNCFS => with_file(a[0], |f| f.inode().map_or(Ok(0), |n| n.sync_fs())),
+        nr::SYNC => {
+            fs::sync_all();
+            Ok(0)
+        }
         nr::MOUNT => vfs::mount(a[0], a[1], a[2], a[3]),
         nr::UMOUNT2 => vfs::umount2(a[0]),
         nr::FCHDIR => vfs::fchdir(a[0]),
@@ -922,12 +934,16 @@ fn uname(buf: usize) -> Result {
     copy_out(buf, &u)
 }
 
-/// reboot(2): power off, restart or halt the machine. Callers sync first (we have no disks).
+/// reboot(2): power off, restart or halt the machine.
 fn reboot(magic1: usize, magic2: usize, cmd: usize) -> Result {
     const MAGIC1: u32 = 0xfee1_dead;
     const MAGIC2: [u32; 4] = [0x2812_1969, 0x0512_1996, 0x1604_1998, 0x2011_2000];
     if magic1 as u32 != MAGIC1 || !MAGIC2.contains(&(magic2 as u32)) {
         return Err(EINVAL);
+    }
+    const CAD_ON: u32 = 0x89AB_CDEF;
+    if ![CAD_ON, 0].contains(&(cmd as u32)) {
+        fs::shutdown(); // Linux leaves syncing to the caller; data loss is worse than a delay
     }
     match cmd as u32 {
         0x4321_FEDC => {
@@ -942,7 +958,7 @@ fn reboot(magic1: usize, magic2: usize, cmd: usize) -> Result {
             println!("reboot: System halted");
             arch::halt()
         }
-        0x89AB_CDEF | 0 => Ok(0), // Ctrl-Alt-Del on/off: there is no such key on a serial line
+        CAD_ON | 0 => Ok(0), // Ctrl-Alt-Del on/off: there is no such key on a serial line
         _ => Err(EINVAL),
     }
 }
@@ -1083,8 +1099,9 @@ fn mmap(addr: usize, len: usize, prot_bits: usize, flags: usize, fd: usize, off:
     } else {
         let file = current()?.lock().file(fd)?;
         match file.inode().map(|n| (n, &n.kind)) {
-            Some((n, Kind::File(_))) => n.contents(),
-            Some((_, Kind::Dir(_))) | None => return Err(EACCES),
+            Some((n, Kind::File(_) | Kind::Disk(_))) if n.is_regular() => Source::of(n),
+            Some((n, _)) if n.is_dir() => return Err(EACCES),
+            None => return Err(EACCES),
             Some(_) => return Err(ENODEV),
         }
     };
