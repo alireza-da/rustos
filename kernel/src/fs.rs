@@ -29,6 +29,7 @@ pub const S_IFBLK: u32 = 0o060000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
 pub const S_IFIFO: u32 = 0o010000;
+pub const S_IFSOCK: u32 = 0o140000;
 
 /// File contents: borrowed from the boot module until written, then a heap copy. Readers
 /// (exec, mmap, read) take a cheap snapshot; a write while a snapshot is alive copies.
@@ -619,6 +620,8 @@ impl Inode {
         let node = match mode & S_IFMT {
             S_IFDIR => new_dir(self.fs, mode & 0o7777),
             S_IFLNK => new_symlink(self.fs, target),
+            // shortcut: socket files hold an empty file; opening one should fail with ENXIO.
+            S_IFSOCK => new_inode(self.fs, mode, Kind::File(Mutex::new(Bytes::Static(&[])))),
             _ => new_file(self.fs, mode & 0o7777, Bytes::Static(&[])),
         };
         self.add(name, node.clone())?;
