@@ -310,8 +310,13 @@ pub fn ioctl(
     const TIOCNOTTY: usize = 0x5422;
     const TIOCGSID: usize = 0x5429;
     let int = |v: u64| out(&(v as i32).to_le_bytes());
+    // Values are read into locals first: user copies must not run under the TTY lock, which
+    // masks interrupts and so keeps page faults from being served.
     match cmd {
-        TCGETS => out(&TTY.lock().termios()),
+        TCGETS => {
+            let t = TTY.lock().termios();
+            out(&t)
+        }
         TCSETS | TCSETSW | TCSETSF => {
             let t = inp(TERMIOS_SIZE)?;
             TTY.lock().set_termios(&t, cmd == TCSETSF);
@@ -324,7 +329,10 @@ pub fn ioctl(
             }
             Ok(0)
         }
-        TIOCGPGRP => int(TTY.lock().pgrp),
+        TIOCGPGRP => {
+            let pgrp = TTY.lock().pgrp;
+            int(pgrp)
+        }
         TIOCSPGRP => {
             let pgrp = i32::from_le_bytes(inp(4)?.try_into().unwrap());
             if pgrp <= 0 {
@@ -333,7 +341,10 @@ pub fn ioctl(
             TTY.lock().pgrp = pgrp as u64;
             Ok(0)
         }
-        TIOCGSID => int(TTY.lock().sid),
+        TIOCGSID => {
+            let sid = TTY.lock().sid;
+            int(sid)
+        }
         TIOCSCTTY => {
             let (pgrp, sid) = process::group(process::current_pid())?;
             let mut tty = TTY.lock();
@@ -357,7 +368,10 @@ pub fn ioctl(
             process::kill_group(pgrp, SIGWINCH);
             Ok(0)
         }
-        FIONREAD => int(TTY.lock().available() as u64),
+        FIONREAD => {
+            let n = TTY.lock().available();
+            int(n as u64)
+        }
         _ => Err(ENOTTY),
     }
 }

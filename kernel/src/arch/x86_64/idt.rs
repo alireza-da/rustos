@@ -4,7 +4,8 @@ use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, Pag
 use x86_64::{PrivilegeLevel, VirtAddr};
 
 use super::{apic, gdt};
-use crate::signal::{SIGFPE, SIGILL, SIGSEGV};
+use crate::signal::{SIGFPE, SIGILL, SIGKILL, SIGSEGV};
+use x86_64::registers::rflags::RFlags;
 
 static IDT: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
     let mut idt = InterruptDescriptorTable::new();
@@ -90,6 +91,23 @@ extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u
 extern "x86-interrupt" fn page_fault(mut frame: InterruptStackFrame, code: PageFaultErrorCode) {
     let user = enter(&frame);
     let addr = Cr2::read_raw();
+    // Demand paging and copy-on-write, unless the fault came from code running with
+    // interrupts off: that can't wait for the address space lock.
+    let irqs_were_on = frame.cpu_flags.contains(RFlags::INTERRUPT_FLAG);
+    if addr < super::USER_END as u64 && irqs_were_on {
+        x86_64::instructions::interrupts::enable();
+        let write = code.contains(PageFaultErrorCode::CAUSED_BY_WRITE);
+        let exec = code.contains(PageFaultErrorCode::INSTRUCTION_FETCH);
+        let served = crate::vm::handle_fault(addr as usize, write, exec);
+        if user && matches!(served, Err(crate::vm::Fault::NoMemory)) {
+            crate::signal::fatal(SIGKILL, format_args!("out of memory, address {addr:#x}"));
+        }
+        x86_64::instructions::interrupts::disable(); // `leave` must not be interrupted
+        if served.is_ok() {
+            leave(user);
+            return;
+        }
+    }
     if !user
         && addr < super::USER_END as u64
         && let Some(fixup) = super::user_copy_fixup(frame.instruction_pointer.as_u64())

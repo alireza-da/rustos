@@ -1,5 +1,11 @@
 //! Physical memory: a frame allocator over Limine's memory map, and the HHDM view of RAM.
 
+use alloc::boxed::Box;
+use core::sync::atomic::AtomicU16;
+use core::sync::atomic::Ordering::SeqCst;
+
+use spin::LazyLock;
+
 use crate::sync::IrqMutex;
 use limine::memmap::{Entry, MEMMAP_USABLE};
 use limine::request::{HhdmRequest, MemmapRequest};
@@ -86,4 +92,55 @@ pub unsafe fn free_frame(frame: u64) {
 /// Bytes of RAM currently allocated (kernel heap, page tables, user memory).
 pub fn used_bytes() -> u64 {
     FRAMES.lock().used * PAGE_SIZE
+}
+
+/// How many more address spaces than one map each frame (copy-on-write after fork, shared
+/// memory), indexed by frame number: 0 for a frame with a single owner.
+static SHARES: LazyLock<Box<[AtomicU16]>> = LazyLock::new(|| {
+    let end = regions()
+        .iter()
+        .filter(|r| r.type_ == MEMMAP_USABLE)
+        .map(|r| r.base + r.length)
+        .max()
+        .unwrap_or(0);
+    (0..end / PAGE_SIZE).map(|_| AtomicU16::new(0)).collect()
+});
+
+/// A page of zeros, mapped read-only wherever anonymous memory is read before it is written.
+static ZERO: LazyLock<u64> = LazyLock::new(|| {
+    let frame = alloc_frame().expect("out of memory");
+    unsafe { core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE as usize) };
+    frame
+});
+
+pub fn zero_frame() -> u64 {
+    *ZERO
+}
+
+fn shares(frame: u64) -> &'static AtomicU16 {
+    &SHARES[(frame / PAGE_SIZE) as usize]
+}
+
+/// One more address space maps user page `frame`; false if too many already do.
+pub fn share(frame: u64) -> bool {
+    frame == zero_frame()
+        || shares(frame)
+            .try_update(SeqCst, SeqCst, |n| n.checked_add(1))
+            .is_ok()
+}
+
+/// One address space stops mapping user page `frame`; the last one frees it.
+pub fn release(frame: u64) {
+    if frame != zero_frame()
+        && shares(frame)
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_err()
+    {
+        unsafe { free_frame(frame) };
+    }
+}
+
+/// Whether user page `frame` belongs to one address space only, so it may be written in place.
+pub fn exclusive(frame: u64) -> bool {
+    frame != zero_frame() && shares(frame).load(SeqCst) == 0
 }

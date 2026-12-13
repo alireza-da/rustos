@@ -9,8 +9,8 @@ mod syscall;
 
 pub use cpu::{count as cpu_count, index as cpu_index, start_others as start_cpus};
 pub use paging::{
-    Prot, current_root, flush_tlb, fork_address_space, free_address_space, map_user, mapped_page,
-    new_address_space, protect_user, unmap_user, user_page, user_regions,
+    Prot, current_root, flush_tlb, fork_address_space, free_address_space, map_user,
+    new_address_space, protect_range, protect_user, pte, resident_pages, set_page, unmap_range,
 };
 pub use signal::{enter_signal_handler, return_from_signal_handler};
 pub use syscall::{UserRegs, enter_user, nr};
@@ -119,6 +119,10 @@ pub fn irq_save() -> bool {
     let on = interrupts::are_enabled();
     interrupts::disable();
     on
+}
+
+pub fn irqs_enabled() -> bool {
+    interrupts::are_enabled()
 }
 
 pub fn irq_restore(on: bool) {

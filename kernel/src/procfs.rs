@@ -274,13 +274,13 @@ fn cmdline(info: &Info) -> Vec<u8> {
     args.iter().flat_map(|a| a.bytes().chain([0])).collect()
 }
 
-/// Mapped user memory in bytes.
-fn vm_size(info: &Info) -> usize {
-    let root = info.process.as_ref().map_or(0, |p| p.lock().root);
-    if root == 0 {
-        return 0;
-    }
-    arch::user_regions(root).iter().map(|r| r.1 - r.0).sum()
+/// Mapped and resident (present in RAM) user memory, in bytes.
+fn memory(info: &Info) -> (usize, usize) {
+    let Some(mm) = info.process.as_ref().and_then(|p| p.lock().mm.clone()) else {
+        return (0, 0);
+    };
+    let size = mm.vm.lock().areas.iter().map(|(s, a)| a.end - s).sum();
+    (size, arch::resident_pages(mm.root) * 4096)
 }
 
 fn tty(info: &Info) -> (u64, i64) {
@@ -295,8 +295,8 @@ fn tty(info: &Info) -> (u64, i64) {
 fn stat(pid: u64, info: &Info) -> String {
     const HZ: u64 = 100; // clock ticks, as AT_CLKTCK says
     let (tty_nr, tpgid) = tty(info);
-    let vsize = vm_size(info);
-    let rss = vsize / 4096;
+    let (vsize, rss) = memory(info);
+    let rss = rss / 4096;
     let start = info.start_us * HZ / 1_000_000;
     let threads = info.signals.thread_count();
     // shortcut: CPU times and fault counts aren't tracked yet, so they read as zero.
@@ -324,13 +324,14 @@ fn status(pid: u64, info: &Info) -> String {
         let p = p.lock();
         (p.umask, p.fds.len())
     });
-    let kb = vm_size(info) / 1024;
+    let (size, rss) = memory(info);
+    let (kb, rss_kb) = (size / 1024, rss / 1024);
     let [pending, blocked, ignored, caught] = info.signals.sets();
     let threads = info.signals.thread_count();
     format!(
         "Name:\t{}\nUmask:\t{umask:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\n\
          PPid:\t{}\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t{fds}\n\
-         VmSize:\t{kb:>8} kB\nVmRSS:\t{kb:>8} kB\nThreads:\t{threads}\nSigPnd:\t{pending:016x}\n\
+         VmSize:\t{kb:>8} kB\nVmRSS:\t{rss_kb:>8} kB\nThreads:\t{threads}\nSigPnd:\t{pending:016x}\n\
          ShdPnd:\t0000000000000000\nSigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\n\
          SigCgt:\t{caught:016x}\n",
         comm(info),
@@ -342,15 +343,16 @@ fn maps(info: &Info) -> String {
     let Some(p) = &info.process else {
         return String::new();
     };
-    let (root, brk_start, brk) = {
-        let p = p.lock();
-        (p.root, p.brk_start, p.brk)
-    };
     let mut s = String::new();
-    if root == 0 {
+    let Some(mm) = p.lock().mm.clone() else {
         return s;
-    }
-    for (start, end, prot) in arch::user_regions(root) {
+    };
+    let vm = mm.vm.lock();
+    let (brk_start, brk) = (vm.brk_start, vm.brk);
+    for (&start, area) in &vm.areas {
+        let (end, prot) = (area.end, area.prot);
+        let offset = area.file.as_ref().map_or(0, |f| f.offset);
+        let shared = if area.shared { 's' } else { 'p' };
         let name = if start < process::STACK_TOP && process::STACK_TOP <= end {
             "[stack]"
         } else if start >= brk_start && start < brk.max(brk_start + 1) {
@@ -361,7 +363,7 @@ fn maps(info: &Info) -> String {
         let flag = |on: bool, c: char| if on { c } else { '-' };
         let _ = writeln!(
             s,
-            "{start:08x}-{end:08x} {}{}{}p 00000000 00:00 0 {:>20}{name}",
+            "{start:08x}-{end:08x} {}{}{}{shared} {offset:08x} 00:00 0 {:>20}{name}",
             flag(prot.read, 'r'),
             flag(prot.write, 'w'),
             flag(prot.exec, 'x'),

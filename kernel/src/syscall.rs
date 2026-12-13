@@ -12,8 +12,9 @@ use limine::request::DateAtBootRequest;
 use crate::arch::{self, Prot, UserRegs, nr};
 use crate::file::{Fd, O_NONBLOCK, OpenFile, Target};
 use crate::fs::{self, Kind, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
-use crate::process::{self, MAX_FDS, MMAP_BASE, MMAP_END, PAGE, Process, Task, page_up};
+use crate::process::{self, MAX_FDS, PAGE, Process, Task};
 use crate::sync::ProcessMutex;
+use crate::vm::{Area, FileData, Mm};
 use crate::{mm, sched, signal};
 
 mod vfs;
@@ -311,23 +312,26 @@ fn current() -> core::result::Result<Arc<ProcessMutex<Process>>, usize> {
     sched::current_process().ok_or(EINVAL)
 }
 
-/// Checks `[ptr, ptr + len)` is mapped user memory (writable if `write`), so a process can't make
-/// the kernel read or write kernel memory. Another thread may still unmap it before the copy,
-/// which `arch::copy_user` survives.
+/// Checks `[ptr, ptr + len)` is user memory, so a process can't make the kernel read or
+/// write kernel memory, and that it is mapped (writable if `write`). Another thread may
+/// still unmap it before the copy, which `arch::copy_user` survives.
 fn check_user(ptr: usize, len: usize, write: bool) -> core::result::Result<(), usize> {
     let end = ptr
         .checked_add(len)
         .filter(|&e| e <= arch::USER_END)
         .ok_or(EFAULT)?;
-    let root = arch::current_root();
-    let mut page = ptr & !(PAGE - 1);
-    while page < end {
-        match arch::user_page(root, page) {
-            Some((_, writable)) if writable || !write => page += PAGE,
-            _ => return Err(EFAULT),
-        }
+    // With interrupts off (under an IrqMutex) page faults aren't served and the address space
+    // can't be locked: the copy itself then fails on any page not yet present.
+    if !arch::irqs_enabled() {
+        return Ok(());
     }
-    Ok(())
+    let mm = sched::current_mm().ok_or(EFAULT)?;
+    let ok = mm.vm.lock().accessible(ptr, end, write);
+    if ok { Ok(()) } else { Err(EFAULT) }
+}
+
+fn current_mm() -> core::result::Result<Arc<Mm>, usize> {
+    sched::current_mm().ok_or(EINVAL)
 }
 
 /// Copies `len` bytes of user memory at `ptr` into the kernel.
@@ -616,9 +620,9 @@ fn getdents64(fd: usize, buf: usize, len: usize) -> Result {
     // shortcut: offsets index a fresh listing, so changes between calls can skip entries.
     list.extend(node.list()?);
     let mut out = vec![0u8; len.min(CHUNK)]; // a short buffer just returns fewer entries
-    let mut off = file.offset.lock();
-    let mut pos = 0;
-    for (i, (name, ino, mode)) in list.iter().enumerate().skip(*off) {
+    let start = *file.offset.lock();
+    let (mut pos, mut next) = (0, start);
+    for (i, (name, ino, mode)) in list.iter().enumerate().skip(start) {
         // struct linux_dirent64: ino, next offset, record length, type, NUL-terminated name.
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
         if pos + reclen > len {
@@ -641,9 +645,10 @@ fn getdents64(fd: usize, buf: usize, len: usize) -> Result {
         };
         rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
         pos += reclen;
-        *off = i + 1;
+        next = i + 1;
     }
-    copy_out(buf, &out[..pos])?;
+    copy_out(buf, &out[..pos])?; // not under the offset lock: it masks interrupts
+    *file.offset.lock() = next;
     Ok(pos)
 }
 
@@ -824,19 +829,14 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
     let parent = current()?;
     let me = sched::current_task().ok_or(EINVAL)?;
     let id = sched::alloc_id();
-    let (process, root, task) = if thread {
+    let (process, mm, task) = if thread {
         let task = Task::new(id, me.tgid, me.group.clone(), me.sig.blocked());
-        (parent, arch::current_root(), task)
+        (parent, current_mm()?, task)
     } else {
-        // The lock keeps other threads from changing the memory while it is copied.
-        let child = {
-            let p = parent.lock();
-            let root = arch::fork_address_space(arch::current_root()).ok_or(ENOMEM)?;
-            p.fork(root)
-        };
-        let root = child.root;
+        let mm = current_mm()?.fork().ok_or(ENOMEM)?;
+        let child = parent.lock().fork(mm.clone());
         let task = Task::new(id, id, child.signals.clone(), me.sig.blocked());
-        (Arc::new(ProcessMutex::new(child)), root, task)
+        (Arc::new(ProcessMutex::new(child)), mm, task)
     };
     let mut regs = regs.clone();
     regs.set_return(0);
@@ -848,7 +848,7 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
         // In the child's memory, which for a thread is ours.
         let _ = match thread {
             true => copy_out(ctid, &tid).map(drop),
-            false => process::map(root, ctid, 4, &tid, process::RW).map_err(|_| EFAULT),
+            false => mm.poke(ctid, &tid).map_err(|_| EFAULT),
         };
     }
     if flags & CLONE_CHILD_CLEARTID != 0 {
@@ -865,7 +865,7 @@ fn fork(regs: &UserRegs, flags: usize, sp: usize, ptid: usize, ctid: usize, tls:
     if !thread {
         process::register(id, me.tgid, &process);
     }
-    sched::spawn_user(&regs, root, tls, process, task);
+    sched::spawn_user(&regs, mm, tls, process, task);
     Ok(id as usize)
 }
 
@@ -1044,31 +1044,7 @@ fn getrandom(buf: usize, len: usize) -> Result {
 
 /// Linux semantics: returns the new break, or the old one if the request can't be met.
 fn brk(addr: usize) -> usize {
-    let Some(p) = sched::current_process() else {
-        return 0;
-    };
-    let mut p = p.lock();
-    if addr <= p.brk {
-        if addr >= p.brk_start {
-            p.brk = addr; // shortcut: shrinking keeps the pages mapped
-        }
-        return p.brk;
-    }
-    let from = page_up(p.brk);
-    if addr > MMAP_BASE
-        || process::map(
-            arch::current_root(),
-            from,
-            page_up(addr) - from,
-            &[],
-            process::RW,
-        )
-        .is_err()
-    {
-        return p.brk;
-    }
-    p.brk = addr;
-    addr
+    sched::current_mm().map_or(0, |mm| mm.vm.lock().brk(addr))
 }
 
 fn prot(bits: usize) -> Prot {
@@ -1091,15 +1067,10 @@ fn user_range(addr: usize, len: usize) -> Result {
     Ok(len)
 }
 
-fn used(root: u64, addr: usize, len: usize) -> Option<usize> {
-    (addr..addr + len)
-        .step_by(PAGE)
-        .find(|&page| arch::mapped_page(root, page).is_some())
-}
-
-// shortcut: pages are allocated and file data copied up front, not on first touch, and file
-// mappings are private copies (MAP_SHARED writes reach no file; the initramfs is read-only).
+// shortcut: MAP_SHARED file mappings are shared only with forked children; writes reach no
+// file until there is a page cache.
 fn mmap(addr: usize, len: usize, prot_bits: usize, flags: usize, fd: usize, off: usize) -> Result {
+    const MAP_SHARED: usize = 0x01;
     const MAP_FIXED: usize = 0x10;
     const MAP_ANONYMOUS: usize = 0x20;
     const MAP_FIXED_NOREPLACE: usize = 0x100000;
@@ -1107,83 +1078,72 @@ fn mmap(addr: usize, len: usize, prot_bits: usize, flags: usize, fd: usize, off:
     if !off.is_multiple_of(PAGE) {
         return Err(EINVAL);
     }
-    let p = current()?;
-    let contents = if flags & MAP_ANONYMOUS != 0 {
+    let file = if flags & MAP_ANONYMOUS != 0 {
         None
     } else {
-        let file = p.lock().file(fd)?;
+        let file = current()?.lock().file(fd)?;
         match file.inode().map(|n| (n, &n.kind)) {
             Some((n, Kind::File(_))) => n.contents(),
             Some((_, Kind::Dir(_))) | None => return Err(EACCES),
             Some(_) => return Err(ENODEV),
         }
     };
-    let data = contents
-        .as_deref()
-        .and_then(|d| d.get(off..))
-        .unwrap_or(&[]);
-    let mut p = p.lock();
-    let root = arch::current_root();
+    let (prot, shared) = (prot(prot_bits), flags & MAP_SHARED != 0);
+    // Linux's default overcommit check: no single private writable mapping beyond all RAM.
+    if prot.write && !(shared && file.is_some()) && len as u64 > mm::usable_bytes() {
+        return Err(ENOMEM);
+    }
+    let mm = current_mm()?;
+    let mut vm = mm.vm.lock();
     let addr = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
         user_range(addr, len)?;
-        if flags & MAP_FIXED_NOREPLACE != 0 && used(root, addr, len).is_some() {
+        if flags & MAP_FIXED_NOREPLACE != 0 && !vm.is_free(addr, addr + len) {
             return Err(EEXIST);
         }
-        process::unmap(root, addr, len);
         addr
-    } else if addr >= PAGE && user_range(addr, len).is_ok() && used(root, addr, len).is_none() {
+    } else if addr >= PAGE && user_range(addr, len).is_ok() && vm.is_free(addr, addr + len) {
         addr // the hint is free
     } else {
-        // First gap from the mmap cursor up.
-        let mut at = p.mmap_next;
-        loop {
-            at.checked_add(len)
-                .filter(|&e| e <= MMAP_END)
-                .ok_or(ENOMEM)?;
-            match used(root, at, len) {
-                Some(page) => at = page + PAGE,
-                None => break,
-            }
-        }
-        p.mmap_next = at + len;
+        let at = vm.gap(vm.mmap_next, len).ok_or(ENOMEM)?;
+        vm.mmap_next = at + len;
         at
     };
-    let data = &data[..data.len().min(len)];
-    process::map(root, addr, len, data, prot(prot_bits)).map_err(|_| ENOMEM)?;
+    let file = file.map(|data| FileData {
+        data,
+        offset: off,
+        end: usize::MAX,
+    });
+    let area = Area {
+        end: addr + len,
+        prot,
+        shared,
+        file,
+    };
+    vm.insert(addr, area);
+    // shortcut: shared pages exist only in page tables, so they are filled in now for fork
+    // to share them all (PROT_NONE ones aren't); give them a shared memory object instead.
+    if shared && (prot.read || prot.write || prot.exec) && vm.populate(addr, addr + len).is_err() {
+        vm.unmap(addr, addr + len);
+        return Err(ENOMEM);
+    }
     Ok(addr)
 }
 
 fn munmap(addr: usize, len: usize) -> Result {
     let len = user_range(addr, len)?;
-    let p = current()?;
-    let _p = p.lock(); // page table edits are serialized per process
-    process::unmap(arch::current_root(), addr, len);
+    current_mm()?.vm.lock().unmap(addr, addr + len);
     Ok(0)
 }
 
 fn mprotect(addr: usize, len: usize, prot_bits: usize) -> Result {
     let len = user_range(addr, len)?;
-    let p = current()?;
-    let _p = p.lock();
-    let root = arch::current_root();
-    let pages = (addr..addr + len).step_by(PAGE);
-    if pages
-        .clone()
-        .any(|page| arch::mapped_page(root, page).is_none())
-    {
-        return Err(ENOMEM);
-    }
-    for page in pages {
-        arch::protect_user(root, page, prot(prot_bits));
-    }
-    arch::flush_tlb(root);
-    Ok(0)
+    let mm = current_mm()?;
+    let ok = mm.vm.lock().protect(addr, addr + len, prot(prot_bits));
+    if ok { Ok(0) } else { Err(ENOMEM) }
 }
 
-/// Only MADV_DONTNEED does anything: the range reads as zeros afterwards, as private
-/// anonymous memory does on Linux. Other advice is accepted and ignored.
-// shortcut: DONTNEED keeps the pages allocated, and zeroes file mappings too where Linux
-// rereads the file; revisit with demand paging.
+/// Only MADV_DONTNEED does anything: private pages start over, as zeros or file data.
+/// Other advice is accepted and ignored.
 fn madvise(addr: usize, len: usize, advice: usize) -> Result {
     const MADV_DONTNEED: usize = 4;
     if len == 0 && addr.is_multiple_of(PAGE) {
@@ -1191,15 +1151,7 @@ fn madvise(addr: usize, len: usize, advice: usize) -> Result {
     }
     let len = user_range(addr, len)?;
     if advice == MADV_DONTNEED {
-        let p = current()?;
-        let _p = p.lock();
-        let root = arch::current_root();
-        for frame in (addr..addr + len)
-            .step_by(PAGE)
-            .filter_map(|page| arch::mapped_page(root, page))
-        {
-            unsafe { core::ptr::write_bytes(mm::phys_to_virt(frame) as *mut u8, 0, PAGE) };
-        }
+        current_mm()?.vm.lock().discard(addr, addr + len);
     }
     Ok(0)
 }
