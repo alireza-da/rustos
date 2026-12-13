@@ -13,14 +13,13 @@ use crate::sync::ProcessMutex as Mutex;
 use crate::arch::Prot;
 use crate::elf::{self, PF_R, PF_W, PF_X, PT_INTERP, PT_LOAD, PT_PHDR};
 use crate::file::{Fd, OpenFile};
-use crate::fs::Bytes;
 use crate::fs::{self, S_IFMT, S_IFREG};
 use crate::signal::{self, SIGCHLD, SigState, ThreadSig};
 use crate::sync::IrqMutex;
 use crate::syscall::errno::{
     E2BIG, EACCES, EBADF, ECHILD, EINVAL, ELOOP, EMFILE, ENOEXEC, ENOMEM, EPERM, ERESTARTSYS, ESRCH,
 };
-use crate::vm::{Area, FileData, Mm};
+use crate::vm::{Area, FileData, Mm, Source};
 use crate::{arch, mm, sched};
 
 pub const PAGE: usize = mm::PAGE_SIZE as usize;
@@ -354,7 +353,9 @@ pub fn set_stopped(pid: u64, sig: Option<i32>) {
 
 /// Turns the calling kernel thread into PID 1 with the console on fds 0-2, then execs `path`.
 /// Returns only on failure, with the errno.
-pub fn start_init(path: &str, env: &[&str]) -> usize {
+/// Becomes PID 1 running the first of `paths` that can be executed; returns the last
+/// errno if none can.
+pub fn start_init(paths: &[&str], env: &[&str]) -> usize {
     let console = Fd {
         file: OpenFile::console(),
         cloexec: false,
@@ -373,8 +374,13 @@ pub fn start_init(path: &str, env: &[&str]) -> usize {
     let task = Task::new(pid, pid, process.lock().signals.clone(), 0);
     register(pid, 0, &process);
     sched::become_user(process, task);
-    let env = env.iter().map(|s| s.to_string()).collect();
-    execve(path, vec![path.to_string()], env)
+    let env: Vec<String> = env.iter().map(|s| s.to_string()).collect();
+    let mut errno = crate::syscall::errno::ENOENT;
+    for path in paths {
+        errno = execve(path, vec![path.to_string()], env.clone());
+        println!("init: cannot run {path}: errno {errno}");
+    }
+    errno
 }
 
 /// wait4: waits for a child of `parent` selected by `pid` (as in kill(2), but -1 is any
@@ -534,16 +540,17 @@ fn prepare_exec(
     for _ in 0..5 {
         let (node, real) = fs::resolve_path(&cwd, &path, true)?;
         let mode = node.mode();
-        let data = node.contents().filter(|_| mode & S_IFMT == S_IFREG);
+        let data = Source::of(&node).filter(|_| mode & S_IFMT == S_IFREG);
         let Some(data) = data.filter(|_| mode & 0o111 != 0) else {
             return Err(EACCES);
         };
-        if let Some(rest) = data.strip_prefix(b"#!") {
+        let head = file_head(&data)?;
+        if let Some(rest) = head.strip_prefix(b"#!") {
             args = shebang(rest, path, args)?;
             path = args[0].clone();
             continue;
         }
-        let img = load(data, &path, &args, &env)?;
+        let img = load(&data, &head, &path, &args, &env)?;
         // Point of no return: the old program is gone from here on, with its other threads.
         // shortcut: the calling thread keeps its id; Linux gives it the process id.
         if !task.group.kill_other_threads(task.tid) {
@@ -599,12 +606,38 @@ struct Image {
     sp: usize,
 }
 
-/// Builds a new address space holding the ELF `image` and its initial stack.
-fn load(image: Bytes, path: &str, args: &[String], env: &[String]) -> Result<Image, usize> {
-    let elf = elf::parse(&image).map_err(|_| ENOEXEC)?;
+/// The start of a file to execute: enough for a script's #! line or an ELF's headers.
+fn file_head(file: &Source) -> Result<Vec<u8>, usize> {
+    let mut len = PAGE;
+    loop {
+        let mut buf = vec![0; len.min(file.len())];
+        let n = file.read(&mut buf, 0)?;
+        buf.truncate(n);
+        // Program headers past the first page are rare; read up to 64 KiB for them.
+        if n < len
+            || len >= 16 * PAGE
+            || elf::parse(&buf, file.len()).is_ok()
+            || !buf.starts_with(b"\x7fELF")
+        {
+            return Ok(buf);
+        }
+        len *= 16;
+    }
+}
+
+/// Builds a new address space holding the ELF `image` (whose start is `head`) and its
+/// initial stack.
+fn load(
+    image: &Source,
+    head: &[u8],
+    path: &str,
+    args: &[String],
+    env: &[String],
+) -> Result<Image, usize> {
+    let elf = elf::parse(head, image.len()).map_err(|_| ENOEXEC)?;
     let mm = Mm::new().ok_or(ENOMEM)?;
     let base = if elf.pie { PIE_BASE } else { 0 };
-    let end = load_segments(&elf, &image, &mm, base, MMAP_BASE)?;
+    let end = load_segments(&elf, image, &mm, base, MMAP_BASE)?;
     // Program headers: PT_PHDR, else wherever the segment holding them was loaded.
     let phdr_addr = elf
         .phdrs
@@ -622,11 +655,15 @@ fn load(image: Bytes, path: &str, args: &[String], env: &[String]) -> Result<Ima
     // libraries and then jumps to the program's entry (AT_ENTRY).
     let (entry, interp_base, mmap_next) = match elf.phdrs.iter().find(|p| p.kind == PT_INTERP) {
         Some(p) => {
-            let name = image.get(p.offset..p.offset + p.filesz).ok_or(ENOEXEC)?;
-            let name = name.strip_suffix(&[0]).unwrap_or(name);
+            let mut name = vec![0; p.filesz.min(PAGE)];
+            if image.read(&mut name, p.offset)? != name.len() {
+                return Err(ENOEXEC);
+            }
+            let name = name.strip_suffix(&[0]).unwrap_or(&name);
             let name = core::str::from_utf8(name).map_err(|_| ENOEXEC)?;
-            let ld_image = fs::resolve("/", name, true)?.contents().ok_or(EACCES)?;
-            let ld = elf::parse(&ld_image).map_err(|_| ENOEXEC)?;
+            let ld_node = fs::resolve("/", name, true)?;
+            let ld_image = Source::of(&ld_node).ok_or(EACCES)?;
+            let ld = elf::parse(&file_head(&ld_image)?, ld_image.len()).map_err(|_| ENOEXEC)?;
             if !ld.pie || ld.phdrs.iter().any(|p| p.kind == PT_INTERP) {
                 return Err(ENOEXEC);
             }
@@ -706,7 +743,7 @@ fn load(image: Bytes, path: &str, args: &[String], env: &[String]) -> Result<Ima
 /// Pages are read from `image` on first touch.
 fn load_segments(
     elf: &elf::Elf,
-    image: &Bytes,
+    image: &Source,
     mm: &Mm,
     base: usize,
     limit: usize,
@@ -726,9 +763,9 @@ fn load_segments(
             write: p.flags & PF_W != 0,
             exec: p.flags & PF_X != 0,
         };
-        image
-            .get(p.offset..p.offset.saturating_add(p.filesz))
-            .ok_or(ENOEXEC)?;
+        if p.offset.saturating_add(p.filesz) > image.len() {
+            return Err(ENOEXEC);
+        }
         // Whole pages, as Linux maps them: the file is laid out page-congruent to memory.
         let page = start & !(PAGE - 1);
         let file = FileData {

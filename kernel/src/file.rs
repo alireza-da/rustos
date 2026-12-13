@@ -97,10 +97,11 @@ impl OpenFile {
                 if self.access() == O_WRONLY {
                     return Err(EBADF);
                 }
-                if matches!(node.kind, Kind::File(_) | Kind::Proc(_)) {
-                    let mut off = self.offset.lock();
-                    let n = read_at(node, buf, *off)?;
-                    *off += n;
+                if node.positional() {
+                    // Not under the offset lock: it masks interrupts, and disk reads wait.
+                    let off = *self.offset.lock();
+                    let n = node.read_at(buf, off)?;
+                    *self.offset.lock() = off + n;
                     return Ok(n);
                 }
                 read_device(node, buf, self.nonblocking())
@@ -136,13 +137,13 @@ impl OpenFile {
                 if self.access() == O_RDONLY {
                     return Err(EBADF);
                 }
-                if let Kind::File(_) = node.kind {
-                    let mut off = self.offset.lock();
-                    if *self.flags.lock() & O_APPEND != 0 {
-                        *off = node.size();
-                    }
-                    let n = write_at(node, data, *off)?;
-                    *off += n;
+                if node.positional() && !matches!(node.kind, Kind::Proc(_)) {
+                    let off = match *self.flags.lock() & O_APPEND {
+                        0 => *self.offset.lock(),
+                        _ => node.size(),
+                    };
+                    let n = node.write_at(data, off)?;
+                    *self.offset.lock() = off + n;
                     return Ok(n);
                 }
                 write_device(node, data)
@@ -179,9 +180,9 @@ impl OpenFile {
     /// pread: reads at `offset` without moving the file offset.
     pub fn pread(&self, buf: &mut [u8], offset: usize) -> Result<usize, usize> {
         match &self.target {
-            Target::Inode(node) if self.access() != O_WRONLY => match node.kind {
-                Kind::File(_) | Kind::Proc(_) => read_at(node, buf, offset),
-                Kind::Dir(_) => Err(EISDIR),
+            Target::Inode(node) if self.access() != O_WRONLY => match node {
+                n if n.positional() => n.read_at(buf, offset),
+                n if n.is_dir() => Err(EISDIR),
                 _ => Err(ESPIPE),
             },
             Target::Inode(_) => Err(EBADF),
@@ -192,9 +193,9 @@ impl OpenFile {
     /// pwrite: writes at `offset` without moving the file offset.
     pub fn pwrite(&self, data: &[u8], offset: usize) -> Result<usize, usize> {
         match &self.target {
-            Target::Inode(node) if self.access() != O_RDONLY => match node.kind {
-                Kind::File(_) => write_at(node, data, offset),
-                Kind::Dir(_) => Err(EISDIR),
+            Target::Inode(node) if self.access() != O_RDONLY => match node {
+                n if n.is_dir() => Err(EISDIR),
+                n if n.positional() && !matches!(n.kind, Kind::Proc(_)) => n.write_at(data, offset),
                 _ => Err(ESPIPE),
             },
             Target::Inode(_) => Err(EBADF),
@@ -221,14 +222,14 @@ impl OpenFile {
     /// ftruncate: the file must be open for writing.
     pub fn truncate(&self, len: usize) -> Result<usize, usize> {
         match &self.target {
-            Target::Inode(node) if self.access() != O_RDONLY => truncate(node, len),
+            Target::Inode(node) if self.access() != O_RDONLY => node.truncate(len),
             _ => Err(EINVAL),
         }
     }
 
     /// A regular (or generated proc) file, where reads go on to the end of the request.
     pub fn is_regular(&self) -> bool {
-        matches!(&self.target, Target::Inode(n) if matches!(n.kind, Kind::File(_) | Kind::Proc(_)))
+        matches!(&self.target, Target::Inode(n) if n.is_regular())
     }
 
     pub fn inode(&self) -> Option<&Arc<Inode>> {
@@ -246,35 +247,6 @@ impl Drop for OpenFile {
             Target::PipeWrite(p) => p.writers.fetch_sub(1, Ordering::Release),
             Target::Inode(_) => 0,
         };
-    }
-}
-
-/// Reads a regular or proc file at `offset`.
-fn read_at(node: &Inode, buf: &mut [u8], offset: usize) -> Result<usize, usize> {
-    let data = node.contents().ok_or(EINVAL)?;
-    let data = data.get(offset..).unwrap_or(&[]);
-    let n = data.len().min(buf.len());
-    buf[..n].copy_from_slice(&data[..n]);
-    Ok(n)
-}
-
-/// Writes a regular file at `offset`, growing it (with zeros in any gap) as needed.
-fn write_at(node: &Inode, data: &[u8], offset: usize) -> Result<usize, usize> {
-    let end = offset.checked_add(data.len()).ok_or(EINVAL)?;
-    node.modify(|v| {
-        if v.len() < end {
-            v.resize(end, 0);
-        }
-        v[offset..end].copy_from_slice(data);
-    })?;
-    Ok(data.len())
-}
-
-pub fn truncate(node: &Inode, len: usize) -> Result<usize, usize> {
-    match node.kind {
-        Kind::File(_) => node.modify(|v| v.resize(len, 0)).map(|_| 0),
-        Kind::Dir(_) => Err(EISDIR),
-        _ => Err(EINVAL),
     }
 }
 

@@ -48,10 +48,10 @@ wait $pid || status=$?
 test $status = 143
 echo "init: signals work"
 # Unmodified dynamically linked Ubuntu programs: ld.so, libc, libselinux, libpcre2.
-test "$(/usr/bin/cat /init | head -n 1)" = "#!/bin/sh"
+test "$(/usr/bin/cat /sbin/init | head -n 1)" = "#!/bin/sh"
 test "$(/usr/bin/ls /bin | wc -l)" = "$(ls /bin | wc -l)"
 /usr/bin/ls /
-# Writable files: the root is a RAM filesystem, as on Linux, and /tmp is a tmpfs.
+# Writable files: the root is ext2 on a disk, and /tmp is a tmpfs.
 cd /tmp
 echo one > a
 echo two >> a
@@ -95,6 +95,40 @@ free
 umount /tmp
 ! grep -q ' /tmp ' /proc/mounts
 echo "init: files, devices and /proc work"
+# Disks: the root and a second ext2 disk, written, unmounted and mounted again.
+grep -q '^/dev/vda1 / ext2 rw ' /proc/mounts
+test "$(dd if=/dev/vdb bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' ')" = 53ef
+echo persisted > /written-by-rustos
+cp /bin/busybox /big.bin
+cmp /bin/busybox /big.bin
+mkdir /scratch
+for i in $(seq 1 300); do echo "file $i" > /scratch/f$i; done
+test "$(ls /scratch | wc -l)" = 300
+test "$(cat /scratch/f123)" = "file 123"
+dd if=/dev/zero of=/scratch/sparse bs=1 count=1 seek=70000000 2>/dev/null
+test "$(stat -c %s /scratch/sparse)" = 70000001
+mv /scratch/f1 /scratch/moved
+mkdir /scratch/sub
+mv /scratch/sub /tmp/../scratch/sub2
+ln -s /written-by-rustos /scratch/link
+ln -s "$(printf '%0100d' 0)" /scratch/longlink
+test "$(readlink /scratch/longlink | wc -c)" = 101
+test "$(cat /scratch/link)" = persisted
+rm -r /scratch
+sync
+mount /dev/vdb /mnt
+test "$(cat /mnt/hello.txt)" = "hello from ext2"
+mkdir /mnt/new
+echo "data disk" > /mnt/new/file.txt
+exec 3< /mnt/hello.txt
+! umount /mnt 2>/dev/null
+exec 3<&-
+umount /mnt
+test ! -e /mnt/hello.txt
+mount -t ext2 /dev/vdb /mnt
+test "$(cat /mnt/new/file.txt)" = "data disk"
+umount /mnt
+echo "init: ext2 disks work"
 # SMP: every CPU is visible, and busy processes spread over more than one.
 test "$(nproc)" = 4
 test "$(grep -c ^processor /proc/cpuinfo)" = 4

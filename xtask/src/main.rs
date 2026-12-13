@@ -46,6 +46,9 @@ const CONSOLE_SCRIPT: &[(&str, &str)] = &[
 const USER_STARTED: &str = "init: busybox sh running";
 /// Printed by the kernel when the shell /init ends in runs `poweroff -f`.
 const BOOT_OK: &str = "reboot: Power down";
+/// Root disk size, and its ext2 partition's (from 1 MiB, leaving room for the backup GPT).
+const DISK_MB: u64 = 64;
+const PART_MB: u64 = 62;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -63,7 +66,11 @@ fn try_main() -> Result {
     let uefi = args.iter().any(|a| a == "--uefi");
     match args.first().map(String::as_str) {
         Some("build") => build(release).map(drop),
-        Some("run") => sh(&mut qemu(&build(release)?, uefi)),
+        Some("run") => {
+            let iso = build(release)?;
+            fresh_disks(&iso)?;
+            sh(&mut qemu(&iso, uefi))
+        }
         Some("test") => boot_test(&build(release)?),
         _ => Err("usage: cargo xtask <build|run|test> [--release] [--uefi]".into()),
     }
@@ -135,12 +142,8 @@ fn build(release: bool) -> Result<PathBuf> {
     fs::create_dir_all(&boot)?;
     fs::create_dir_all(&efi)?;
     fs::copy(&kernel, iso_root.join("boot/kernel"))?;
-    let hello = fs::read(target.join(USER_TARGET).join("release/hello"))?;
+    let hello = target.join(USER_TARGET).join("release/hello");
     let glibc_hello = target.join(GLIBC_TARGET).join("release/hello");
-    fs::write(
-        iso_root.join("boot/initramfs.cpio"),
-        initramfs(root, hello, &glibc_hello)?,
-    )?;
     fs::copy(root.join("xtask/limine.conf"), boot.join("limine.conf"))?;
     for f in [
         "limine-bios.sys",
@@ -177,30 +180,36 @@ fn build(release: bool) -> Result<PathBuf> {
         .arg("bios-install")
         .arg("--quiet")
         .arg(&iso))?;
+    root_tree(&target.join("rootdir"), root, &hello, &glibc_hello)?;
     Ok(iso)
 }
 
-/// Root filesystem as a cpio "newc" archive, the format Linux initramfs uses:
-/// /init, busybox with a symlink per applet in /bin, the hello test program (static, and
-/// dynamic as hello-glibc), and the DYNAMIC programs, with the libraries `ldd` lists for the
-/// dynamic ones at the same paths.
-fn initramfs(root: &Path, hello: Vec<u8>, glibc_hello: &Path) -> Result<Vec<u8>> {
-    let busybox = fs::read(BUSYBOX)
+/// New disk images (next to the ISO), so every boot starts from the same state.
+fn fresh_disks(iso: &Path) -> Result {
+    let target = iso.parent().unwrap();
+    root_disk(&target.join("disk.img"), &target.join("rootdir"))?;
+    data_disk(&target.join("data.img"), &target.join("datadir"))
+}
+
+/// Root filesystem tree: /sbin/init (the test script), busybox with a symlink per applet
+/// in /bin, the hello test program (static, and dynamic as hello-glibc), and the DYNAMIC
+/// programs, with the libraries `ldd` lists for the dynamic ones at the same paths.
+fn root_tree(dir: &Path, root: &Path, hello: &Path, glibc_hello: &Path) -> Result {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let _ = fs::remove_dir_all(dir);
+    for d in ["bin", "sbin", "dev", "proc", "sys", "tmp", "mnt"] {
+        fs::create_dir_all(dir.join(d))?;
+    }
+    fs::set_permissions(dir.join("tmp"), fs::Permissions::from_mode(0o1777))?;
+    fs::copy(root.join("rootfs/init"), dir.join("sbin/init"))?;
+    fs::copy(BUSYBOX, dir.join("bin/busybox"))
         .map_err(|e| format!("{BUSYBOX}: {e} (install the busybox-static package)"))?;
+    fs::copy(hello, dir.join("bin/hello"))?;
+    fs::copy(glibc_hello, dir.join("bin/hello-glibc"))?;
     let list = Command::new(BUSYBOX).arg("--list").output()?;
-    let mut cpio = Cpio::default();
-    cpio.add("bin", 0o040755, b"");
-    cpio.add("dev", 0o040755, b"");
-    cpio.add("proc", 0o040555, b"");
-    cpio.add("sys", 0o040555, b"");
-    cpio.add("tmp", 0o041777, b"");
-    cpio.add("init", 0o100755, &fs::read(root.join("rootfs/init"))?);
-    cpio.add("bin/busybox", 0o100755, &busybox);
-    cpio.add("bin/hello", 0o100755, &hello);
-    cpio.add("bin/hello-glibc", 0o100755, &fs::read(glibc_hello)?);
     for applet in String::from_utf8(list.stdout)?.lines() {
         if applet != "busybox" {
-            cpio.add(&format!("bin/{applet}"), 0o120777, b"busybox");
+            symlink("busybox", dir.join("bin").join(applet))?;
         }
     }
     let mut files: std::collections::BTreeSet<_> = DYNAMIC.iter().map(|p| p.to_string()).collect();
@@ -213,71 +222,92 @@ fn initramfs(root: &Path, hello: Vec<u8>, glibc_hello: &Path) -> Result<Vec<u8>>
         }
     }
     for path in files {
-        let mut dir = String::new();
-        for part in path[1..]
-            .split('/')
-            .rev()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            dir = if dir.is_empty() {
-                part.into()
-            } else {
-                format!("{dir}/{part}")
-            };
-            cpio.add(&dir, 0o040755, b"");
-        }
-        cpio.add(&path[1..], 0o100755, &fs::read(&path)?); // fs::read follows symlinks
+        let to = dir.join(&path[1..]);
+        fs::create_dir_all(to.parent().unwrap())?;
+        fs::copy(&path, to)?; // follows symlinks
     }
-    Ok(cpio.finish())
+    Ok(())
 }
 
-/// cpio "newc" writer: entries and the inode number of the last one.
-#[derive(Default)]
-struct Cpio(Vec<u8>, u32);
+/// Root disk: a GPT whose one partition (from 1 MiB) is an ext2 filesystem holding `tree`.
+fn root_disk(path: &Path, tree: &Path) -> Result {
+    fs::File::create(path)?.set_len(DISK_MB << 20)?;
+    let mut sfdisk = Command::new("sfdisk")
+        .args(["-q", "-X", "gpt"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    sfdisk.stdin.take().unwrap().write_all(b",,L\n")?;
+    if !sfdisk.wait()?.success() {
+        return Err("sfdisk failed".into());
+    }
+    sh(Command::new("mke2fs")
+        .args([
+            "-q",
+            "-F",
+            "-t",
+            "ext2",
+            "-E",
+            "offset=1048576,root_owner=0:0",
+            "-d",
+        ])
+        .arg(tree)
+        .arg(path)
+        .arg(format!("{}k", PART_MB << 10)))
+}
 
-impl Cpio {
-    fn add(&mut self, name: &str, mode: u32, data: &[u8]) {
-        self.1 += 1;
-        // ino, mode, uid, gid, nlink, mtime, filesize, dev major/minor, rdev major/minor,
-        // name size (with NUL), checksum.
-        let size = data.len() as u32;
-        let fields = [
-            self.1,
-            mode,
-            0,
-            0,
-            1,
-            0,
-            size,
-            0,
-            0,
-            0,
-            0,
-            name.len() as u32 + 1,
-            0,
-        ];
-        self.0.extend_from_slice(b"070701");
-        for f in fields {
-            self.0.extend_from_slice(format!("{f:08x}").as_bytes());
+/// A whole-disk ext2 filesystem (no partition table) for mount tests.
+fn data_disk(path: &Path, dir: &Path) -> Result {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("hello.txt"), "hello from ext2\n")?;
+    let _ = fs::remove_file(path);
+    sh(Command::new("mke2fs")
+        .args(["-q", "-F", "-t", "ext2", "-E", "root_owner=0:0", "-d"])
+        .arg(dir)
+        .arg(path)
+        .arg("8M"))
+}
+
+/// After a boot test: the filesystems must be consistent and hold what /init wrote.
+fn check_disks(target: &Path) -> Result {
+    use std::os::unix::fs::FileExt;
+    let disk = fs::File::open(target.join("disk.img"))?;
+    let mut part = vec![0; (PART_MB << 20) as usize];
+    disk.read_exact_at(&mut part, 1 << 20)?;
+    let root = target.join("root.ext2");
+    fs::write(&root, part)?;
+    for img in [&root, &target.join("data.img")] {
+        let out = Command::new("e2fsck").arg("-fn").arg(img).output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "e2fsck {}: {}{}",
+                img.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
         }
-        self.0.extend_from_slice(name.as_bytes());
-        self.0.push(0);
-        self.pad();
-        self.0.extend_from_slice(data);
-        self.pad();
     }
-
-    fn pad(&mut self) {
-        self.0.resize(self.0.len().next_multiple_of(4), 0);
+    let cat = |img: &Path, file: &str| -> Result<Vec<u8>> {
+        let out = Command::new("debugfs")
+            .args(["-R", &format!("cat {file}")])
+            .arg(img)
+            .stderr(Stdio::null())
+            .output()?;
+        Ok(out.stdout)
+    };
+    if cat(&root, "/written-by-rustos")? != b"persisted\n" {
+        return Err("/written-by-rustos missing on the root disk".into());
     }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.add("TRAILER!!!", 0, b"");
-        self.0
+    if cat(&root, "/big.bin")? != fs::read(BUSYBOX)? {
+        return Err("/big.bin on the root disk differs from busybox".into());
     }
+    if cat(&target.join("data.img"), "/new/file.txt")? != b"data disk\n" {
+        return Err("/new/file.txt missing on the data disk".into());
+    }
+    println!("disks: e2fsck clean, written files intact");
+    Ok(())
 }
 
 fn qemu(iso: &Path, uefi: bool) -> Command {
@@ -300,7 +330,15 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
     ]);
     // KVM when /dev/kvm is usable, otherwise QEMU falls back to TCG emulation.
     q.args(["-accel", "kvm", "-accel", "tcg"]);
-    q.arg("-cdrom").arg(iso);
+    q.arg("-cdrom").arg(iso).args(["-boot", "order=d"]);
+    for (i, name) in ["disk.img", "data.img"].iter().enumerate() {
+        let disk = iso.with_file_name(name);
+        q.arg("-drive").arg(format!(
+            "file={},if=none,format=raw,id=vd{i}",
+            disk.display()
+        ));
+        q.args(["-device", &format!("virtio-blk-pci,drive=vd{i}")]);
+    }
     if uefi {
         q.args(["-bios", OVMF]);
     }
@@ -311,6 +349,7 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
 fn boot_test(iso: &Path) -> Result {
     for uefi in [false, true] {
         let fw = if uefi { "UEFI" } else { "BIOS" };
+        fresh_disks(iso)?;
         let start = Instant::now();
         let mut child = qemu(iso, uefi)
             .stdin(Stdio::piped())
@@ -374,6 +413,7 @@ fn boot_test(iso: &Path) -> Result {
             return Err(format!("{fw}: QEMU still running after power down").into());
         }
         let user_start = user_start.ok_or(format!("{fw}: {USER_STARTED:?} never printed"))?;
+        check_disks(iso.parent().unwrap()).map_err(|e| format!("{fw}: {e}"))?;
         println!(
             "{fw}: boot ok: /init started {user_start:.0?} after QEMU start, test done in {elapsed:.0?}"
         );

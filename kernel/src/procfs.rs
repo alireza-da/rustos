@@ -235,7 +235,11 @@ fn global(g: Global) -> String {
         }
         Global::Mounts => {
             for m in MOUNTS.lock().iter() {
-                let _ = writeln!(s, "{} {} {} rw 0 0", m.source, m.path, m.fstype);
+                let ro = match &m.root.kind {
+                    Kind::Disk(d) if d.sb.driver.read_only() => "ro",
+                    _ => "rw",
+                };
+                let _ = writeln!(s, "{} {} {} {ro} 0 0", m.source, m.path, m.fstype);
             }
             if s.is_empty() || !s.contains(" / ") {
                 s.insert_str(0, "rootfs / rootfs rw 0 0\n");
@@ -244,6 +248,9 @@ fn global(g: Global) -> String {
         Global::Filesystems => {
             for name in ["sysfs", "tmpfs", "devtmpfs", "proc", "ramfs", "rootfs"] {
                 let _ = writeln!(s, "nodev\t{name}");
+            }
+            for name in ["ext2", "ext3", "ext4"] {
+                let _ = writeln!(s, "\t{name}");
             }
         }
         Global::Version => {

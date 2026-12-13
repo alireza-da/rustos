@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::{self, Prot};
-use crate::fs::Bytes;
+use crate::fs::{Bytes, Inode, Kind};
 use crate::process::{MMAP_BASE, MMAP_END, PAGE, RW, page_up};
 use crate::sync::ProcessMutex as Mutex;
 use crate::{mm, sched};
@@ -26,9 +26,47 @@ pub struct Area {
 /// address `end` (where an ELF segment's file part stops), and zeros after that.
 #[derive(Clone)]
 pub struct FileData {
-    pub data: Bytes,
+    pub data: Source,
     pub offset: usize,
     pub end: usize,
+}
+
+/// A mapped file: a snapshot of an in-memory file, or a storage file, whose page cache
+/// frames are mapped directly.
+#[derive(Clone)]
+pub enum Source {
+    Bytes(Bytes),
+    Inode(Arc<Inode>),
+}
+
+impl Source {
+    /// The contents of regular file `node`.
+    pub fn of(node: &Arc<Inode>) -> Option<Source> {
+        match &node.kind {
+            Kind::Disk(_) if node.is_regular() => Some(Source::Inode(node.clone())),
+            _ => node.contents().map(Source::Bytes),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Source::Bytes(b) => b.len(),
+            Source::Inode(n) => n.size(),
+        }
+    }
+
+    /// Reads at `offset`; returns how much there was.
+    pub fn read(&self, buf: &mut [u8], offset: usize) -> Result<usize, usize> {
+        match self {
+            Source::Bytes(b) => {
+                let src = b.get(offset..).unwrap_or(&[]);
+                let n = src.len().min(buf.len());
+                buf[..n].copy_from_slice(&src[..n]);
+                Ok(n)
+            }
+            Source::Inode(n) => n.read_at(buf, offset),
+        }
+    }
 }
 
 /// An address space, shared by the threads of a process; freed with the last reference.
@@ -179,16 +217,45 @@ impl Vm {
     /// Maps not-present `page` of `area` (which starts at `start`) to a new frame holding its
     /// initial contents: file data, then zeros.
     fn fill_in(&self, area: &Area, start: usize, page: usize) -> Result<(), Fault> {
+        let at = area
+            .file
+            .as_ref()
+            .map(|f| f.offset.saturating_add(page - start));
+        // A whole page of a storage file: map its page cache frame (copy-on-write if private).
+        if let (Some(f), Some(at)) = (&area.file, at)
+            && let Source::Inode(node) = &f.data
+            && at % PAGE == 0
+            && page + PAGE <= f.end
+        {
+            let index = (at / PAGE) as u64;
+            let frame = node.page_frame(index).map_err(|_| Fault::Bad)?;
+            if mm::share(frame) {
+                let prot = match area.shared {
+                    true => area.prot,
+                    false => Prot {
+                        write: false,
+                        ..area.prot
+                    },
+                };
+                if area.shared && area.prot.write {
+                    node.shared_write(index);
+                }
+                return arch::map_user(self.root, page, frame, prot).map_err(|_| {
+                    mm::release(frame);
+                    Fault::NoMemory
+                });
+            }
+        }
         let frame = mm::alloc_frame().ok_or(Fault::NoMemory)?;
         let dst = mm::phys_to_virt(frame) as *mut u8;
         unsafe { core::ptr::write_bytes(dst, 0, PAGE) };
-        if let Some(f) = &area.file {
-            let src = f
-                .data
-                .get(f.offset.saturating_add(page - start)..)
-                .unwrap_or(&[]);
-            let n = f.end.saturating_sub(page).min(PAGE).min(src.len());
-            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n) };
+        if let (Some(f), Some(at)) = (&area.file, at) {
+            let n = f.end.saturating_sub(page).min(PAGE);
+            let buf = unsafe { core::slice::from_raw_parts_mut(dst, n) };
+            if f.data.read(buf, at).is_err() {
+                unsafe { mm::free_frame(frame) };
+                return Err(Fault::Bad);
+            }
         }
         arch::map_user(self.root, page, frame, area.prot).map_err(|_| {
             unsafe { mm::free_frame(frame) };
