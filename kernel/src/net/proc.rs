@@ -52,8 +52,16 @@ pub fn read(n: usize) -> String {
                         hex4(mask)
                     );
                 };
-                if let Some(gw) = i.gateway {
-                    route(Ipv4Addr::UNSPECIFIED, gw, 0x3, Ipv4Addr::UNSPECIFIED);
+                const UP: u16 = 1;
+                const GATEWAY: u16 = 2;
+                const HOST: u16 = 4;
+                for r in net
+                    .routes
+                    .iter()
+                    .filter(|r| net.ifaces[r.iface].name == i.name)
+                {
+                    let host = if r.dst.prefix_len() == 32 { HOST } else { 0 };
+                    route(r.dst.address(), r.gw, UP | GATEWAY | host, r.dst.netmask());
                 }
                 for c in v4 {
                     route(
@@ -93,55 +101,54 @@ pub fn read(n: usize) -> String {
         }
         file => {
             let (is_tcp, v6) = (file.starts_with("tcp"), file.ends_with('6'));
-            // Sockets on several interfaces show once (a listener has one per interface).
+            // Sockets on several interfaces show once (UDP bound to any address has one per
+            // interface). The any address is IPv6 if an IPv6 socket asked for it.
             let mut lines = BTreeSet::new();
-            for i in &net.ifaces {
-                for (_, sock) in i.sockets.iter() {
+            let any = |a: Option<IpAddress>, tagged_v6: bool| match a {
+                Some(a) => (is_v6(a) == v6).then_some(a),
+                None => (tagged_v6 == v6).then_some(unspecified(v6)),
+            };
+            let listen = |a: IpAddress, port: u16, st: u8| {
+                format!(
+                    "{}:{port:04X} {}:0000 {st:02X}",
+                    addr(a),
+                    addr(unspecified(v6))
+                )
+            };
+            if is_tcp {
+                for l in net.listeners.values() {
+                    if let Some(a) = any(l.endpoint.addr, l.v6) {
+                        lines.insert(listen(a, l.endpoint.port, 0xA));
+                    }
+                }
+            }
+            for (n, i) in net.ifaces.iter().enumerate() {
+                for (h, sock) in i.sockets.iter() {
                     let line = match sock {
                         Socket::Tcp(t) if is_tcp => {
-                            let (Some(l), r) = (t.local_endpoint(), t.remote_endpoint()) else {
-                                if t.state() != tcp::State::Listen {
-                                    continue;
-                                }
-                                let l = t.listen_endpoint();
-                                let a = l.addr.unwrap_or(unspecified(v6));
-                                if is_v6(a) != v6 {
-                                    continue;
-                                }
-                                lines.insert(format!(
-                                    "{}:{:04X} {}:0000 0A",
-                                    addr(a),
-                                    l.port,
-                                    addr(unspecified(v6))
-                                ));
+                            // Listening ones were listed above.
+                            let (Some(l), Some(r)) = (t.local_endpoint(), t.remote_endpoint())
+                            else {
                                 continue;
                             };
                             if is_v6(l.addr) != v6 {
                                 continue;
                             }
-                            let r = r.map_or((unspecified(v6), 0), |r| (r.addr, r.port));
                             format!(
                                 "{}:{:04X} {}:{:04X} {:02X}",
                                 addr(l.addr),
                                 l.port,
-                                addr(r.0),
-                                r.1,
+                                addr(r.addr),
+                                r.port,
                                 state(t.state())
                             )
                         }
                         Socket::Udp(u) if !is_tcp => {
                             let l = u.endpoint();
-                            // shortcut: an unbound-address UDP socket shows in both udp and udp6.
-                            let a = l.addr.unwrap_or(unspecified(v6));
-                            if is_v6(a) != v6 {
+                            let Some(a) = any(l.addr, net.v6_any.contains(&(n, h))) else {
                                 continue;
-                            }
-                            format!(
-                                "{}:{:04X} {}:0000 07",
-                                addr(a),
-                                l.port,
-                                addr(unspecified(v6))
-                            )
+                            };
+                            listen(a, l.port, 7)
                         }
                         _ => continue,
                     };

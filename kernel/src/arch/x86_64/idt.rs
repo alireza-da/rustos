@@ -26,6 +26,7 @@ static IDT: LazyLock<InterruptDescriptorTable> = LazyLock::new(|| {
     }
     idt[apic::TIMER_VECTOR].set_handler_fn(timer);
     idt[apic::DEVICE_VECTOR].set_handler_fn(device);
+    idt[apic::INTX_VECTOR].set_handler_fn(device);
     idt[apic::HALT_VECTOR].set_handler_fn(halt);
     idt[apic::FLUSH_VECTOR].set_handler_fn(flush_tlb);
     idt[apic::SPURIOUS_VECTOR].set_handler_fn(ignore);
@@ -158,8 +159,8 @@ extern "x86-interrupt" fn flush_tlb(frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn device(frame: InterruptStackFrame) {
     let user = enter(&frame);
+    crate::drivers::interrupt(); // first: it silences level-triggered devices before EOI
     apic::eoi();
-    crate::drivers::interrupt();
     leave(user);
 }
 

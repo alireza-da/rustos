@@ -7,11 +7,10 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use super::errno::{EBADF, EEXIST, EINTR, EINVAL, ENOENT, ERESTARTNOHAND, ERESTARTSYS};
 use super::{Result, copy_out, current, realtime_us, user_bytes};
-use crate::arch;
 use crate::file::{
     Fd, O_NONBLOCK, OpenFile, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI, POLLRDNORM,
     POLLWRNORM, Stream, Target,
@@ -19,7 +18,9 @@ use crate::file::{
 use crate::process::MAX_FDS;
 use crate::signal;
 use crate::sync::IrqMutex;
+use crate::sync::Lock;
 use crate::wait::{self, Stop, WaitQueue};
+use crate::{arch, process, sched};
 
 const O_CLOEXEC: usize = 0o2000000;
 const O_RDWR: u32 = 2;
@@ -808,4 +809,114 @@ pub fn signalfd(fd: usize, mask: usize, size: usize, flags: usize) -> Result {
         .ok_or(EINVAL)?;
     s.mask.store(mask, SeqCst);
     Ok(fd)
+}
+
+/// Each process's real-time timer (alarm, setitimer ITIMER_REAL): pid → (when it next
+/// fires, then every how many µs; 0: once).
+static ALARMS: Lock<BTreeMap<u64, (u64, u64)>> = Lock::new(BTreeMap::new());
+/// Wakes the thread that fires them, when they change.
+static ALARMS_CHANGED: WaitQueue = WaitQueue::new();
+static ALARM_KICK: AtomicBool = AtomicBool::new(false);
+static ALARM_THREAD: AtomicBool = AtomicBool::new(false);
+const SIGALRM: usize = 14;
+
+/// Sets the caller's real-time timer to fire in `value` µs (0: never), then every
+/// `interval` µs. Returns the old setting as (µs left, interval).
+fn set_alarm(value: u64, interval: u64) -> (u64, u64) {
+    if !ALARM_THREAD.swap(true, SeqCst) {
+        sched::spawn(fire_alarms);
+    }
+    let (pid, now) = (process::current_pid(), arch::now_us());
+    let mut alarms = ALARMS.lock();
+    let old = alarms.get(&pid).map_or((0, 0), |&(at, every)| {
+        (at.saturating_sub(now).max(1), every)
+    });
+    match value {
+        0 => alarms.remove(&pid),
+        _ => alarms.insert(pid, (now + value, interval)),
+    };
+    drop(alarms);
+    ALARM_KICK.store(true, SeqCst);
+    ALARMS_CHANGED.wake_all();
+    old
+}
+
+fn fire_alarms() {
+    loop {
+        let next = ALARMS.lock().values().map(|a| a.0).min();
+        let kicked = || ALARM_KICK.swap(false, SeqCst).then_some(());
+        let _ = wait::wait(&[&ALARMS_CHANGED], next, false, kicked);
+        let now = arch::now_us();
+        let mut due = Vec::new();
+        ALARMS.lock().retain(|&pid, (at, every)| {
+            if *at > now {
+                return true;
+            }
+            due.push(pid);
+            *at = now + *every;
+            *every != 0
+        });
+        for pid in due {
+            if process::kill(0, pid as isize, SIGALRM).is_err() {
+                ALARMS.lock().remove(&pid); // it exited
+            }
+        }
+    }
+}
+
+pub fn alarm(secs: usize) -> Result {
+    let (left, _) = set_alarm(secs as u64 * 1_000_000, 0);
+    Ok(left.div_ceil(1_000_000) as usize)
+}
+
+/// struct itimerval: interval, then value, each a timeval.
+fn itimerval(interval: u64, value: u64) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    for (i, us) in [interval, value].into_iter().enumerate() {
+        b[16 * i..16 * i + 8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
+        b[16 * i + 8..16 * i + 16].copy_from_slice(&(us % 1_000_000).to_le_bytes());
+    }
+    b
+}
+
+const ITIMER_REAL: usize = 0;
+
+// shortcut: ITIMER_REAL only; the CPU-time timers (VIRTUAL, PROF) need per-process CPU
+// accounting.
+pub fn setitimer(which: usize, new: usize, old: usize) -> Result {
+    if which != ITIMER_REAL {
+        return Err(EINVAL);
+    }
+    let (interval, value) = match new {
+        0 => (0, 0), // as Linux: no new value disarms
+        _ => {
+            let b = user_bytes(new, 32)?;
+            let us = |at: usize| -> core::result::Result<u64, usize> {
+                let (s, u) = (u64_at(&b, at), u64_at(&b, at + 8));
+                if s as i64 >= 0 && u < 1_000_000 {
+                    Ok(s.saturating_mul(1_000_000).saturating_add(u))
+                } else {
+                    Err(EINVAL)
+                }
+            };
+            (us(0)?, us(16)?)
+        }
+    };
+    let (left, every) = set_alarm(value, interval);
+    if old != 0 {
+        copy_out(old, &itimerval(every, left))?;
+    }
+    Ok(0)
+}
+
+pub fn getitimer(which: usize, out: usize) -> Result {
+    if which != ITIMER_REAL {
+        return Err(EINVAL);
+    }
+    let now = arch::now_us();
+    let setting = ALARMS.lock().get(&process::current_pid()).copied();
+    let (left, every) =
+        setting.map_or((0, 0), |(at, every)| (at.saturating_sub(now).max(1), every));
+    copy_out(out, &itimerval(every, left))?;
+    Ok(0)
 }

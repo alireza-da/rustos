@@ -97,6 +97,19 @@ impl Function {
         self.write(4, cmd | MEMORY | BUS_MASTER | INTX_OFF);
     }
 
+    /// Delivers the device's legacy INTx interrupt to `INTX_VECTOR`, for devices without
+    /// MSI. Returns whether it could. It is level-triggered: the driver must silence the
+    /// device from `drivers::on_interrupt`.
+    pub fn enable_intx(&self) -> bool {
+        const INTX_OFF: u32 = 1 << 10;
+        let (line, pin) = (self.read(0x3C) as u8, (self.read(0x3C) >> 8) as u8);
+        if pin == 0 || !hw::route_intx(line) {
+            return false;
+        }
+        self.write(4, self.read(4) & 0xFFFF & !INTX_OFF);
+        true
+    }
+
     /// Capabilities as (id, offset).
     pub fn caps(&self) -> impl Iterator<Item = (u8, u16)> + '_ {
         const HAS_CAPS: u32 = 1 << 20;
@@ -190,6 +203,9 @@ fn scan(bus: u8, found: &mut Vec<Function>) {
                 }
                 continue;
             }
+            // INTx off until a driver wants it: a device nobody drives could otherwise
+            // hold a shared level-triggered line asserted forever.
+            f.write(4, f.read(4) & 0xFFFF | 1 << 10);
             found.push(f);
             let header = f.read(0xC) >> 16 & 0xFF;
             if header & 0x7F == 1 {

@@ -7,8 +7,10 @@ mod virtio;
 mod virtio_blk;
 mod virtio_net;
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::sync::IrqMutex;
 use crate::syscall::errno::EIO;
 use crate::wait::WaitQueue;
 use crate::{arch, pci};
@@ -29,8 +31,22 @@ static IRQ: WaitQueue = WaitQueue::new();
 
 static IRQS: AtomicU64 = AtomicU64::new(0);
 
-/// A device interrupt (MSI) arrived.
+/// Silences a device on a level-triggered line: (function, argument).
+type Ack = (fn(usize), usize);
+
+static ACKS: IrqMutex<Vec<Ack>> = IrqMutex::new(Vec::new());
+
+/// Runs `ack(arg)` on every device interrupt, before the end of interrupt: it must make a
+/// device on a level-triggered (INTx) line drop it.
+pub fn on_interrupt(ack: fn(usize), arg: usize) {
+    ACKS.lock().push((ack, arg));
+}
+
+/// A device interrupt arrived.
 pub fn interrupt() {
+    for &(ack, arg) in ACKS.lock().iter() {
+        ack(arg);
+    }
     IRQS.fetch_add(1, Relaxed);
     IRQ.wake_all();
 }

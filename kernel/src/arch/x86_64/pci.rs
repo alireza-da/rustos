@@ -50,6 +50,46 @@ pub fn msi_message() -> (u64, u32) {
     )
 }
 
+/// Routes legacy interrupt line `line` (the firmware's PCI Interrupt Line, an ISA IRQ
+/// number) through the I/O APIC to `apic::INTX_VECTOR` on the boot CPU.
+// shortcut: trusts the firmware's Interrupt Line instead of the ACPI _PRT (needs AML); add
+// an AML interpreter when a machine leaves it unset.
+pub fn route_intx(line: u8) -> bool {
+    const POLARITY_LOW: u32 = 1 << 13;
+    const LEVEL: u32 = 1 << 15;
+    if line == 0 || line >= 16 {
+        return false; // 0xFF: firmware didn't assign one
+    }
+    // PCI interrupts are level-triggered and active low unless the MADT says otherwise.
+    let (gsi, flags) = acpi::irq_override(line).unwrap_or((line as u32, 0b1111));
+    let Some((phys, base)) = acpi::ioapic_for(gsi) else {
+        return false;
+    };
+    let regs = map_phys(phys, 0x20, false);
+    let reg = |i: u32| unsafe {
+        (regs as *mut u32).write_volatile(i);
+        ((regs + 0x10) as *const u32).read_volatile()
+    };
+    let set = |i: u32, v: u32| unsafe {
+        (regs as *mut u32).write_volatile(i);
+        ((regs + 0x10) as *mut u32).write_volatile(v);
+    };
+    let pin = gsi - base;
+    if pin > reg(1) >> 16 & 0xFF {
+        return false;
+    }
+    let mut low = apic::INTX_VECTOR as u32; // fixed delivery, physical destination
+    if flags & 3 != 1 {
+        low |= POLARITY_LOW; // 0b11, or bus default (low for PCI)
+    }
+    if flags >> 2 & 3 != 1 {
+        low |= LEVEL;
+    }
+    set(0x11 + 2 * pin, cpu::lapic_id(0) << 24);
+    set(0x10 + 2 * pin, low);
+    true
+}
+
 /// Maps a device's registers (uncached).
 pub fn map_device(phys: u64, len: usize) -> usize {
     map_phys(phys, len, false)

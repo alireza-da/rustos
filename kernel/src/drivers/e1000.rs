@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use super::virtio::{rd, wr};
 use super::virtio_net::fmt_mac;
-use crate::mm;
 use crate::net::stack::{self, Nic};
 use crate::pci::Function;
+use crate::{drivers, mm};
 
 const CTRL: usize = 0x0000;
 const ICR: usize = 0x00C0;
@@ -70,9 +70,10 @@ pub fn probe(f: &Function) {
     }
     match init(f) {
         Some(nic) => {
-            let mac = nic.mac;
+            let (mac, polled) = (nic.mac, nic.polled);
             let n = stack::add_nic(Box::new(nic));
-            println!("e1000: eth{} {}", n - 1, fmt_mac(&mac));
+            let how = if polled { " (polled)" } else { "" };
+            println!("e1000: eth{} {}{how}", n - 1, fmt_mac(&mac));
         }
         None => println!("e1000: {:02x}:{:02x}.{}: not usable", f.bus, f.dev, f.func),
     }
@@ -87,13 +88,23 @@ fn page() -> Option<u64> {
 fn init(f: &Function) -> Option<E1000> {
     let regs = f.map_bar(0)?;
     f.enable();
-    // The 82574 has MSI; QEMU's 8254x has none and no IOAPIC routing exists here yet.
-    // shortcut: cards without MSI are polled every millisecond; route INTx through the
-    // IOAPIC to stop that.
-    let polled = !f.enable_msi_only();
     let reg = |off| rd::<u32>(regs, off);
     let set = |off, v: u32| wr::<u32>(regs, off, v);
     set(IMC, u32::MAX);
+    // The 82574 has MSI; the 8254x only INTx, which is level-triggered: reading ICR in
+    // the interrupt handler lowers it.
+    let polled = !f.enable_msi_only() && {
+        let intx = f.enable_intx();
+        if intx {
+            drivers::on_interrupt(
+                |regs| {
+                    let _ = rd::<u32>(regs, ICR);
+                },
+                regs,
+            );
+        }
+        !intx
+    };
     set(CTRL, reg(CTRL) | CTRL_RST);
     for _ in 0..1_000_000 {
         if reg(CTRL) & CTRL_RST == 0 {
