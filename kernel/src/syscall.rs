@@ -70,6 +70,7 @@ pub mod errno {
     pub const EADDRNOTAVAIL: usize = 99;
     pub const ENETUNREACH: usize = 101;
     pub const EISCONN: usize = 106;
+    pub const ENOBUFS: usize = 105;
     pub const ENOTCONN: usize = 107;
     pub const ECONNREFUSED: usize = 111;
     pub const EALREADY: usize = 114;

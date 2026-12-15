@@ -34,6 +34,8 @@ const CTRL_SLU: u32 = 1 << 6;
 const CTRL_RST: u32 = 1 << 26;
 const RCTL_EN: u32 = 1 << 1;
 const RCTL_BAM: u32 = 1 << 15;
+/// Accept all multicast: IPv6 neighbor discovery and router advertisements need it.
+const RCTL_MPE: u32 = 1 << 4;
 const RCTL_SECRC: u32 = 1 << 26;
 const TCTL_EN: u32 = 1 << 1;
 const TCTL_PSP: u32 = 1 << 3;
@@ -149,7 +151,7 @@ fn init(f: &Function) -> Option<E1000> {
     set(RDLEN, ring_len);
     set(RDH, 0);
     set(RDT, RING as u32 - 1);
-    set(RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC); // 2 KiB buffers
+    set(RCTL, RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC); // 2 KiB buffers
     set(TDBAL, tx_ring as u32);
     set(TDBAH, (tx_ring >> 32) as u32);
     set(TDLEN, ring_len);

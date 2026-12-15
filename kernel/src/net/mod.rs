@@ -7,6 +7,7 @@ use crate::file::{OpenFile, Stream};
 
 pub mod ifreq;
 pub mod inet;
+pub mod netlink;
 pub mod proc;
 pub mod stack;
 pub mod unix;

@@ -18,6 +18,7 @@ use smoltcp::socket::{dhcpv4, tcp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Cidr, Ipv6Address,
+    Ipv6Cidr,
 };
 
 use crate::sync::Lock;
@@ -195,7 +196,7 @@ pub struct Net {
     /// DNS servers learned by DHCP.
     pub dns: Vec<Ipv4Addr>,
     /// IPv4 routes through routers; each card's own network needs none.
-    // shortcut: IPv4 only, as cards get no IPv6 addresses yet (no SLAAC or DHCPv6).
+    // shortcut: IPv6 has only the default routes SLAAC learns (no DHCPv6, no static ones).
     pub routes: Vec<Route>,
     /// UDP and ICMP sockets of IPv6 sockets bound to the any address, which smoltcp keeps
     /// without an address family.
@@ -256,7 +257,16 @@ impl Net {
         };
         let mut config = Config::new(hw);
         config.random_seed = arch::now_us() ^ 0x9e37_79b9_7f4a_7c15;
-        let iface = Interface::new(config, &mut phy, now());
+        // A card learns its IPv6 addresses and router from router advertisements.
+        config.slaac = matches!(hw, HardwareAddress::Ethernet(_));
+        let mut iface = Interface::new(config, &mut phy, now());
+        // Its link-local address (fe80::, from the MAC); SLAAC sends from it.
+        let link = Ipv6Cidr::new(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 64);
+        if let Some(ll) = Ipv6Cidr::from_link_prefix(&link, hw) {
+            iface.update_ip_addrs(|a| {
+                let _ = a.push(IpCidr::Ipv6(ll));
+            });
+        }
         self.ifaces.push(Iface {
             name,
             index: self.ifaces.len() as u32 + 1,
@@ -341,7 +351,8 @@ impl Net {
             });
         let mine: Vec<_> = mine.collect();
         self.ifaces[n].iface.routes_mut().update(|t| {
-            t.clear();
+            // SLAAC keeps the IPv6 ones.
+            t.retain(|r| !matches!(r.cidr, IpCidr::Ipv4(_)));
             for r in mine {
                 let _ = t.push(r);
             }
@@ -421,8 +432,19 @@ impl Net {
                 }
                 _ => None,
             });
+        // IPv6 default routes, which SLAAC learned.
+        let v6_default = (0..self.ifaces.len())
+            .filter(|&i| up(i) && matches!(dst, IpAddress::Ipv6(_)))
+            .filter(|&i| {
+                self.ifaces[i]
+                    .iface
+                    .routes()
+                    .get_default_ipv6_route()
+                    .is_some()
+            })
+            .map(|i| (0, i));
         let mut best: Option<(u8, usize)> = None;
-        for (len, i) in on_link.chain(routed) {
+        for (len, i) in on_link.chain(routed).chain(v6_default) {
             if best.is_none_or(|b| len > b.0) {
                 best = Some((len, i));
             }
