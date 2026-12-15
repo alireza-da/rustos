@@ -37,6 +37,7 @@ fn main() {
     #[cfg(target_arch = "x86_64")]
     unix_sockets();
     inet_sockets();
+    interfaces();
     #[cfg(target_arch = "x86_64")]
     epoll_server();
     threads();
@@ -484,6 +485,55 @@ fn inet_sockets() {
     println!(
         "hello: tcp and udp over 127.0.0.1 and ::1: echo, 16 clients at once, refusal, datagrams"
     );
+}
+
+/// The C library's getifaddrs, which asks the kernel over a netlink socket: lo is up
+/// with 127.0.0.1 and ::1.
+fn interfaces() {
+    use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+    #[repr(C)]
+    struct IfAddrs {
+        next: *mut IfAddrs,
+        name: *const c_char,
+        flags: c_uint,
+        addr: *const u8, // struct sockaddr
+        netmask: *const u8,
+        broadcast: *const u8,
+        data: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn getifaddrs(list: *mut *mut IfAddrs) -> c_int;
+        fn freeifaddrs(list: *mut IfAddrs);
+    }
+    const IFF_UP: c_uint = 1;
+    const IFF_LOOPBACK: c_uint = 8;
+    let mut list = std::ptr::null_mut();
+    assert_eq!(unsafe { getifaddrs(&mut list) }, 0, "getifaddrs");
+    let mut found = BTreeSet::new();
+    let mut at = list;
+    while let Some(i) = unsafe { at.as_ref() } {
+        let name = unsafe { CStr::from_ptr(i.name) }.to_str().unwrap();
+        if name == "lo" && !i.addr.is_null() {
+            assert_eq!(i.flags & (IFF_UP | IFF_LOOPBACK), IFF_UP | IFF_LOOPBACK);
+            // sa_family, then sockaddr_in's address at 4 or sockaddr_in6's at 8.
+            let a =
+                |at: usize, len: usize| unsafe { std::slice::from_raw_parts(i.addr.add(at), len) };
+            match u16::from_ne_bytes(a(0, 2).try_into().unwrap()) {
+                2 => found.insert(std::net::IpAddr::from(
+                    <[u8; 4]>::try_from(a(4, 4)).unwrap(),
+                )),
+                10 => found.insert(std::net::IpAddr::from(
+                    <[u8; 16]>::try_from(a(8, 16)).unwrap(),
+                )),
+                _ => false,
+            };
+        }
+        at = i.next;
+    }
+    unsafe { freeifaddrs(list) };
+    let want = ["127.0.0.1", "::1"].map(|a| a.parse().unwrap());
+    assert!(want.iter().all(|a| found.contains(a)), "lo has {found:?}");
+    println!("hello: getifaddrs lists lo with 127.0.0.1 and ::1");
 }
 
 fn cpu() -> usize {

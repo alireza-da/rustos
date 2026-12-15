@@ -455,7 +455,9 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
     // One card of each kind, each on its own QEMU user network (DHCP, DNS, NAT to the host);
     // romfile= keeps the firmware from trying to boot from them.
     for (i, card) in ["virtio-net-pci", "e1000", "e1000e"].iter().enumerate() {
-        q.args(["-netdev", &format!("user,id=n{i},net=10.0.{}.0/24", i + 2)]);
+        let n = i + 2;
+        let net = format!("user,id=n{i},net=10.0.{n}.0/24,ipv6-net=fd00:{n}::/64");
+        q.args(["-netdev", &net]);
         q.args(["-device", &format!("{card},netdev=n{i},romfile=")]);
     }
     if uefi {
@@ -464,7 +466,7 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
     q
 }
 
-/// What the guest reaches on the host, as 10.0.N.2:port (QEMU user networking forwards
+/// What the guest reaches on the host, as 10.0.N.2:port or [fd00:N::2]:port (QEMU user networking forwards
 /// its router address to the host's loopback): HTTP serving busybox, and DNS answering
 /// DNS_NAME with DNS_ADDR.
 const HTTP_PORT: u16 = 18080;
@@ -474,46 +476,51 @@ const DNS_ADDR: [u8; 4] = [10, 9, 8, 7];
 
 fn host_servers() -> Result {
     use std::net::{TcpListener, UdpSocket};
-    let http = TcpListener::bind(("127.0.0.1", HTTP_PORT))
-        .map_err(|e| format!("HTTP server on port {HTTP_PORT}: {e}"))?;
-    thread::spawn(move || {
-        for conn in http.incoming().flatten() {
-            thread::spawn(move || {
-                let mut reader = BufReader::new(&conn);
-                let mut request = String::new();
-                let _ = reader.read_line(&mut request);
-                // The headers, up to the blank line.
-                let mut line = String::new();
-                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
-                    line.clear();
-                }
-                let reply = match request.split_whitespace().nth(1) {
-                    Some("/busybox") => fs::read(BUSYBOX).ok(),
-                    _ => None,
-                };
-                let mut conn = &conn;
-                let _ = match reply {
-                    Some(body) => write!(
-                        conn,
-                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .and_then(|()| conn.write_all(&body)),
-                    None => conn.write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
-                };
-            });
-        }
-    });
-    let dns = UdpSocket::bind(("127.0.0.1", DNS_PORT))
-        .map_err(|e| format!("DNS server on port {DNS_PORT}: {e}"))?;
-    thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while let Ok((n, from)) = dns.recv_from(&mut buf) {
-            if let Some(reply) = dns_reply(&buf[..n]) {
-                let _ = dns.send_to(&reply, from);
+    // The guest reaches IPv4 loopback through 10.0.N.2 and IPv6 loopback through fd00:N::2.
+    for host in ["127.0.0.1", "::1"] {
+        let http = TcpListener::bind((host, HTTP_PORT))
+            .map_err(|e| format!("HTTP server on {host} port {HTTP_PORT}: {e}"))?;
+        thread::spawn(move || {
+            for conn in http.incoming().flatten() {
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(&conn);
+                    let mut request = String::new();
+                    let _ = reader.read_line(&mut request);
+                    // The headers, up to the blank line.
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        line.clear();
+                    }
+                    let reply = match request.split_whitespace().nth(1) {
+                        Some("/busybox") => fs::read(BUSYBOX).ok(),
+                        _ => None,
+                    };
+                    let mut conn = &conn;
+                    let _ = match reply {
+                        Some(body) => write!(
+                            conn,
+                            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .and_then(|()| conn.write_all(&body)),
+                        None => {
+                            conn.write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        }
+                    };
+                });
             }
-        }
-    });
+        });
+        let dns = UdpSocket::bind((host, DNS_PORT))
+            .map_err(|e| format!("DNS server on {host} port {DNS_PORT}: {e}"))?;
+        thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = dns.recv_from(&mut buf) {
+                if let Some(reply) = dns_reply(&buf[..n]) {
+                    let _ = dns.send_to(&reply, from);
+                }
+            }
+        });
+    }
     Ok(())
 }
 

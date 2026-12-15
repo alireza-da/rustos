@@ -10,6 +10,7 @@ use super::{Result, copy_out, current, user_bytes};
 use crate::file::{Fd, O_NONBLOCK};
 use crate::net::ifreq;
 use crate::net::inet::{self, Inet, Proto};
+use crate::net::netlink::{self, Netlink};
 use crate::net::unix::{self, Unix};
 use crate::net::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_TRUNC, SOL_SOCKET, Socket};
 
@@ -18,6 +19,7 @@ const SOCK_CLOEXEC: usize = 0o2000000;
 const AF_UNIX: usize = unix::AF_UNIX as usize;
 const AF_INET: usize = 2;
 const AF_INET6: usize = 10;
+const AF_NETLINK: usize = netlink::AF_NETLINK as usize;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
 /// Most files one message may pass (Linux's SCM_MAX_FD).
@@ -78,6 +80,11 @@ pub fn socket(domain: usize, ty: usize, protocol: usize) -> Result {
             };
             install(Inet::new(v6, proto), flags)
         }
+        // SOCK_RAW or SOCK_DGRAM
+        AF_NETLINK if ty != 2 && ty != 3 => Err(ESOCKTNOSUPPORT),
+        // shortcut: route netlink only (no uevents, sock_diag, generic netlink).
+        AF_NETLINK if protocol != netlink::NETLINK_ROUTE => Err(EPROTONOSUPPORT),
+        AF_NETLINK => install(Netlink::new(ty), flags),
         _ => Err(EAFNOSUPPORT),
     }
 }

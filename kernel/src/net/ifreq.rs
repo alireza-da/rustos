@@ -36,10 +36,10 @@ const IFF_BROADCAST: u16 = 0x2;
 const IFF_LOOPBACK: u16 = 0x8;
 const IFF_RUNNING: u16 = 0x40;
 const IFF_MULTICAST: u16 = 0x1000;
-const RTF_GATEWAY: u16 = 0x2;
+pub const RTF_GATEWAY: u16 = 0x2;
 const RTF_HOST: u16 = 0x4;
-const ARPHRD_ETHER: u16 = 1;
-const ARPHRD_LOOPBACK: u16 = 772;
+pub const ARPHRD_ETHER: u16 = 1;
+pub const ARPHRD_LOOPBACK: u16 = 772;
 
 pub fn is_ifreq(cmd: usize) -> bool {
     (0x8910..=0x8970).contains(&cmd) && cmd != SIOCGIFCONF
@@ -61,6 +61,21 @@ fn name_of(req: &[u8]) -> &str {
     let name = &req[..16];
     let len = name.iter().position(|&b| b == 0).unwrap_or(16);
     core::str::from_utf8(&name[..len]).unwrap_or("")
+}
+
+/// Interface `n`'s IFF_* flags.
+pub fn flags(net: &Net, n: usize) -> u16 {
+    let kind = if n == LO {
+        IFF_LOOPBACK
+    } else {
+        IFF_BROADCAST | IFF_MULTICAST
+    };
+    let up = if net.ifaces[n].up {
+        IFF_UP | IFF_RUNNING
+    } else {
+        0
+    };
+    kind | up
 }
 
 fn v4(net: &Net, n: usize) -> Option<Ipv4Cidr> {
@@ -86,15 +101,8 @@ pub fn ifreq(cmd: usize, req: &mut [u8; IFREQ]) -> Result<bool, usize> {
     let addr = || v4(&net, n).ok_or(EADDRNOTAVAIL);
     let out: Option<[u8; 16]> = match cmd {
         SIOCGIFFLAGS => {
-            let i = &net.ifaces[n];
-            let kind = if n == LO {
-                IFF_LOOPBACK
-            } else {
-                IFF_BROADCAST | IFF_MULTICAST
-            };
-            let up = if i.up { IFF_UP | IFF_RUNNING } else { 0 };
             let mut s = [0; 16];
-            s[..2].copy_from_slice(&(kind | up).to_le_bytes());
+            s[..2].copy_from_slice(&flags(&net, n).to_le_bytes());
             Some(s)
         }
         SIOCGIFADDR => Some(sockaddr_in(addr()?.address())),

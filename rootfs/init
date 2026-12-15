@@ -158,9 +158,11 @@ cmp /mnt/big.bin /bin/busybox
 umount /mnt
 echo "init: FAT32 and ext4 disks work"
 # Network: lo and three cards (virtio-net, e1000, e1000e) configured by ip=dhcp. Boot
-# waits for the first; QEMU's e1000 starts receiving 1s after it is enabled.
+# waits for the first; QEMU's e1000 starts receiving 1s after it is enabled. IPv6
+# addresses come from router advertisements (SLAAC), one fd00:N::/64 network per card.
 for i in $(seq 1 30); do
-    test "$(route -n | grep -c 'UG .* eth')" = 3 && break
+    test "$(route -n | grep -c 'UG .* eth')" = 3 &&
+        test "$(grep -c '^fd00000[234]' /proc/net/if_inet6)" = 3 && break
     sleep 0.1
 done
 ifconfig
@@ -169,6 +171,8 @@ ifconfig lo | grep -q 'inet addr:127.0.0.1 '
 ifconfig lo | grep -q 'inet6 addr: ::1/128'
 ifconfig eth0 | grep -q 'inet addr:10.0.2.15 .*Mask:255.255.255.0'
 ifconfig eth1 | grep -q 'HWaddr 52:54:00:12:34:57'
+ifconfig eth0 | grep -q 'inet6 addr: fe80::5054:ff:fe12:3456/64 Scope:Link'
+ifconfig eth0 | grep -q 'inet6 addr: fd00:2::5054:ff:fe12:3456/64 Scope:Global'
 test "$(ifconfig | grep -c '^eth')" = 3
 route -n | grep -q '^0.0.0.0 *10.0.2.2 *0.0.0.0 *UG .* eth0$'
 route -n | grep -q '^10.0.3.0 *0.0.0.0 *255.255.255.0 *U .* eth1$'
@@ -203,6 +207,10 @@ for n in 2 3 4; do
     cmp /tmp/fetched /bin/busybox
     rm /tmp/fetched
     nslookup rustos.test 10.0.$n.2:15353 | grep -q '10\.9\.8\.7'
+    ping6 -c 1 -W 5 fd00:$n::2
+    wget -q -O /tmp/fetched "http://[fd00:$n::2]:18080/busybox"
+    cmp /tmp/fetched /bin/busybox
+    rm /tmp/fetched
 done
 ! nslookup nowhere.test 10.0.2.2:15353 > /dev/null 2>&1
 # A more specific route wins: a host route sends 10.0.2.2 out of eth1, not eth0.
@@ -220,7 +228,50 @@ route del -host 10.0.2.2 gw 10.0.3.2
 route del -net 192.168.77.0 netmask 255.255.255.0
 ! route -n | grep -q '^10.0.2.2 \|^192.168.77.0 '
 ping -c 1 -W 5 10.0.2.2
-echo "init: ping, HTTP and DNS over virtio-net, e1000 and e1000e; routes"
+echo "init: ping, HTTP and DNS over virtio-net, e1000 and e1000e, IPv4 and IPv6; routes"
+# Netlink: ip lists and changes interfaces, addresses and routes.
+ip addr
+ip route
+ip -6 route
+ip link | grep -q '^3: eth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500'
+ip addr show dev lo | grep -q 'inet 127.0.0.1/8 scope host lo'
+ip addr show dev eth0 | grep -q 'inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0'
+ip addr show dev eth0 | grep -q 'inet6 fd00:2::5054:ff:fe12:3456/64 scope global'
+ip route | grep -q '^default via 10.0.2.2 dev eth0'
+ip route | grep -q '^10.0.3.0/24 dev eth1 .*src 10.0.3.15'
+ip -6 route | grep -q '^default via fe80::.* dev eth0'
+ip addr add 10.0.4.30/24 dev eth2
+ip addr show dev eth2 | grep -q 'inet 10.0.4.30/24 '
+ip addr del 10.0.4.30/24 dev eth2
+! ip addr show dev eth2 | grep -q 'inet '
+ip addr add 10.0.4.15/24 dev eth2
+ip addr add fd00:4::99/64 dev eth2
+ip addr show dev eth2 | grep -q 'inet6 fd00:4::99/64'
+ip addr del fd00:4::99/64 dev eth2
+! ip addr show dev eth2 | grep -q 'fd00:4::99'
+ip route add 192.168.78.0/24 via 10.0.4.2
+ip route | grep -q '^192.168.78.0/24 via 10.0.4.2 dev eth2'
+ip route del 192.168.78.0/24
+! ip route | grep -q '^192.168.78.0'
+ip link set eth2 down
+! ip link show eth2 | grep -q 'UP'
+ip link set eth2 up
+ip link show eth2 | grep -q ',UP'
+echo "init: ip lists and changes links, addresses and routes over netlink"
+# nc: TCP over lo, and HTTP to the host over IPv4 and IPv6.
+nc -l -p 5556 > /tmp/nc &
+pid=$!
+sleep 0.2
+echo hello-nc | nc 127.0.0.1 5556
+wait $pid
+test "$(cat /tmp/nc)" = hello-nc
+for host in 10.0.3.2 fd00:3::2; do
+    printf 'GET /busybox HTTP/1.0\r\n\r\n' | nc $host 18080 > /tmp/nc
+    head -1 /tmp/nc | grep -q '200 OK'
+    test "$(wc -c < /tmp/nc)" -gt "$(wc -c < /bin/busybox)"
+done
+rm /tmp/nc
+echo "init: nc over lo, IPv4 and IPv6"
 # SMP: every CPU is visible, and busy processes spread over more than one.
 test "$(nproc)" = 4
 test "$(grep -c ^processor /proc/cpuinfo)" = 4

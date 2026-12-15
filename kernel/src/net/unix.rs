@@ -102,7 +102,7 @@ pub struct Unix {
 }
 
 /// Runs `f` once if `nonblock` (EAGAIN if it can't go on), else sleeps on `wq` until it can.
-fn block<T>(
+pub(super) fn block<T>(
     wq: &WaitQueue,
     nonblock: bool,
     mut f: impl FnMut() -> Option<Result<T, usize>>,
