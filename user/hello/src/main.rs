@@ -37,6 +37,8 @@ fn main() {
     #[cfg(target_arch = "x86_64")]
     unix_sockets();
     inet_sockets();
+    #[cfg(target_arch = "x86_64")]
+    epoll_server();
     threads();
     println!("hello from Linux userspace: args={args:?}");
 }
@@ -237,10 +239,46 @@ fn events() {
         SIGUSR1 as u32
     );
     assert_eq!(syscall6(14, 1, mask_ptr, 0, 8, 0, 0), 0, "unblock SIGUSR1");
+
+    // alarm and setitimer: SIGALRM comes when the timer runs out (read here by signalfd).
+    const SIGALRM: usize = 14;
+    let alrm: u64 = 1 << (SIGALRM - 1);
+    let alrm_ptr = &raw const alrm as usize;
+    assert_eq!(syscall6(14, 0, alrm_ptr, 0, 8, 0, 0), 0, "block SIGALRM");
+    let afd = fd(
+        syscall6(289, usize::MAX, alrm_ptr, 8, CLOEXEC, 0, 0),
+        "signalfd4",
+    );
+    assert_eq!(syscall3(37, 5, 0, 0), 0, "alarm");
+    assert_eq!(syscall3(37, 0, 0, 0), 5, "alarm: seconds left");
+    let once = [0i64, 0, 0, 40_000]; // no interval, fire in 40 ms
+    let mut old = [1i64; 4];
+    let (once_ptr, old_ptr) = (once.as_ptr() as usize, old.as_mut_ptr() as usize);
+    assert_eq!(syscall3(38, 0, once_ptr, old_ptr), 0, "setitimer");
+    assert_eq!(old, [0; 4], "no timer before");
+    let start = Instant::now();
+    assert_eq!(syscall3(0, afd, info.as_mut_ptr() as usize, 128), 128);
+    assert!(
+        start.elapsed() >= Duration::from_millis(35),
+        "SIGALRM early"
+    );
+    assert_eq!(
+        u32::from_le_bytes(info[..4].try_into().unwrap()),
+        SIGALRM as u32
+    );
+    let mut now = [1i64; 4];
+    assert_eq!(
+        syscall3(36, 0, now.as_mut_ptr() as usize, 0),
+        0,
+        "getitimer"
+    );
+    assert_eq!(now, [0; 4], "a fired one-shot timer is off");
+    assert_eq!(syscall6(14, 1, alrm_ptr, 0, 8, 0, 0), 0, "unblock SIGALRM");
+    syscall3(3, afd, 0, 0);
     for f in [ep, efd, tfd, sfd] {
         syscall3(3, f, 0, 0);
     }
-    println!("hello: poll, select, epoll, eventfd, timerfd and signalfd wait and wake");
+    println!("hello: poll, select, epoll, eventfd, timerfd, signalfd and alarm wait and wake");
 }
 
 /// AF_UNIX: stream sockets by path, datagrams, seqpacket boundaries, peer credentials and
@@ -532,6 +570,91 @@ fn status_kb(field: &str) -> usize {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with(field)).unwrap();
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// One thread serves many TCP clients at once: non-blocking sockets and epoll.
+#[cfg(target_arch = "x86_64")]
+fn epoll_server() {
+    use std::collections::BTreeMap;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    const EPOLLIN: u32 = 1;
+    const EPOLLRDHUP: u32 = 0x2000;
+    const CLIENTS: usize = 64;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ep = syscall3(291, 0o2000000, 0, 0);
+    assert!(ep >= 0, "epoll_create1: {ep}");
+    let ep = ep as usize;
+    let ctl = |op: usize, fd: i32, data: u64| {
+        let ev = EpollEvent {
+            events: EPOLLIN | EPOLLRDHUP,
+            data,
+        };
+        let r = syscall6(233, ep, op, fd as usize, &raw const ev as usize, 0, 0);
+        assert_eq!(r, 0, "epoll_ctl {op}");
+    };
+    const LISTENER: u64 = u64::MAX;
+    ctl(1, listener.as_raw_fd(), LISTENER);
+
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|k| {
+            thread::spawn(move || {
+                let msg: Vec<u8> = (0..1000).map(|i| (i + k) as u8).collect();
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(&msg).unwrap();
+                s.shutdown(Shutdown::Write).unwrap();
+                let mut back = Vec::new();
+                s.read_to_end(&mut back).unwrap();
+                assert!(back == msg, "echo to client {k}");
+            })
+        })
+        .collect();
+    let mut conns = BTreeMap::new();
+    let (mut next, mut served) = (0u64, 0);
+    let mut evs = [EpollEvent { events: 0, data: 0 }; 16];
+    let mut buf = [0u8; 4096];
+    while served < CLIENTS {
+        let n = syscall6(232, ep, evs.as_mut_ptr() as usize, evs.len(), 5000, 0, 0);
+        assert!(n > 0, "epoll_wait: {n}");
+        for e in &evs[..n as usize] {
+            let key = e.data;
+            if key == LISTENER {
+                loop {
+                    match listener.accept() {
+                        Ok((c, _)) => {
+                            c.set_nonblocking(true).unwrap();
+                            ctl(1, c.as_raw_fd(), next);
+                            conns.insert(next, c);
+                            next += 1;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("accept: {e}"),
+                    }
+                }
+                continue;
+            }
+            let c: &mut TcpStream = conns.get_mut(&key).unwrap();
+            let finished = loop {
+                match c.read(&mut buf) {
+                    Ok(0) => break true,
+                    // Small replies: the send buffer always has room.
+                    Ok(n) => c.write_all(&buf[..n]).unwrap(),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
+                    Err(e) => panic!("read: {e}"),
+                }
+            };
+            if finished {
+                ctl(2, c.as_raw_fd(), 0);
+                conns.remove(&key);
+                served += 1;
+            }
+        }
+    }
+    clients.into_iter().for_each(|c| c.join().unwrap());
+    println!("hello: one thread served {CLIENTS} tcp clients at once with epoll");
 }
 
 #[cfg(target_arch = "x86_64")]

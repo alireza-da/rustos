@@ -55,6 +55,9 @@ pub mod nr {
     pub const DUP: usize = 32;
     pub const DUP2: usize = 33;
     pub const PAUSE: usize = 34;
+    pub const GETITIMER: usize = 36;
+    pub const ALARM: usize = 37;
+    pub const SETITIMER: usize = 38;
     pub const NANOSLEEP: usize = 35;
     pub const GETPID: usize = 39;
     pub const SENDFILE: usize = 40;

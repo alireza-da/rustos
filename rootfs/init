@@ -188,10 +188,39 @@ ifconfig | grep -q '^eth2'
 nc -l -p 5555 > /dev/null &
 pid=$!
 sleep 0.2
-grep -q ':15B3 00000000:0000 0A ' /proc/net/tcp
+# busybox nc listens on IPv6 (which takes IPv4 too), as on Linux.
+cat /proc/net/tcp /proc/net/tcp6 | grep -q ':15B3 0*:0000 0A '
 kill $pid
 wait $pid || true
 echo "init: network interfaces, routes and /proc/net work"
+# Traffic: ping, and over each card (virtio-net, e1000, e1000e) its router, a file fetched
+# over HTTP and a name looked up over DNS, both served by `cargo xtask test` on the host.
+ping -c 1 -W 5 127.0.0.1
+ping6 -c 1 -W 5 ::1
+for n in 2 3 4; do
+    ping -c 1 -W 5 10.0.$n.2
+    wget -q -O /tmp/fetched http://10.0.$n.2:18080/busybox
+    cmp /tmp/fetched /bin/busybox
+    rm /tmp/fetched
+    nslookup rustos.test 10.0.$n.2:15353 | grep -q '10\.9\.8\.7'
+done
+! nslookup nowhere.test 10.0.2.2:15353 > /dev/null 2>&1
+# A more specific route wins: a host route sends 10.0.2.2 out of eth1, not eth0.
+tx_packets() { sed -n "s/^ *$1://p" /proc/net/dev | awk '{print $10}'; }
+route add -host 10.0.2.2 gw 10.0.3.2
+route add -net 192.168.77.0 netmask 255.255.255.0 gw 10.0.4.2
+route -n | grep -q '^10.0.2.2 *10.0.3.2 *255.255.255.255 *UGH .* eth1$'
+route -n | grep -q '^192.168.77.0 *10.0.4.2 *255.255.255.0 *UG .* eth2$'
+eth0=$(tx_packets eth0)
+eth1=$(tx_packets eth1)
+ping -c 1 -W 1 10.0.2.2 > /dev/null 2>&1 || true
+test "$(tx_packets eth1)" -gt "$eth1"
+test "$(tx_packets eth0)" = "$eth0"
+route del -host 10.0.2.2 gw 10.0.3.2
+route del -net 192.168.77.0 netmask 255.255.255.0
+! route -n | grep -q '^10.0.2.2 \|^192.168.77.0 '
+ping -c 1 -W 5 10.0.2.2
+echo "init: ping, HTTP and DNS over virtio-net, e1000 and e1000e; routes"
 # SMP: every CPU is visible, and busy processes spread over more than one.
 test "$(nproc)" = 4
 test "$(grep -c ^processor /proc/cpuinfo)" = 4

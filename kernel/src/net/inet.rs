@@ -30,6 +30,27 @@ pub const IPPROTO_TCP: usize = 6;
 pub const IPPROTO_UDP: usize = 17;
 pub const IPPROTO_IPV6: usize = 41;
 pub const IPPROTO_ICMPV6: usize = 58;
+const SOL_RAW: usize = 255;
+
+/// An ICMP message as an IPv4 raw socket receives it: inside its IP header.
+fn with_ipv4_header(icmp: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+    let mut p = vec![0u8; 20];
+    p[0] = 0x45; // version 4, 20-byte header
+    p[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+    p[8] = 64; // TTL
+    p[9] = 1; // ICMP
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    let sum = p
+        .chunks(2)
+        .map(|w| u16::from_be_bytes([w[0], w[1]]) as u32)
+        .sum::<u32>();
+    let sum = (sum & 0xFFFF) + (sum >> 16);
+    let sum = !(((sum & 0xFFFF) + (sum >> 16)) as u16);
+    p[10..12].copy_from_slice(&sum.to_be_bytes());
+    p.extend_from_slice(icmp);
+    p
+}
 const IPPROTO_IP: usize = 0;
 /// Largest UDP payload over IPv4.
 const UDP_MAX: usize = 65507;
@@ -39,7 +60,13 @@ const UDP_BUF: usize = 256 * 1024;
 pub enum Proto {
     Tcp,
     Udp,
+    /// Ping sockets: datagram ICMP, echo identifier chosen by the kernel.
     Icmp,
+    /// Raw ICMP sockets (what ping opens): the program's own identifiers, and IPv4 replies
+    /// arrive with their IP header.
+    // shortcut: echo replies only (smoltcp hands raw sockets nothing else), to the first
+    // identifier sent; full raw sockets with smoltcp's socket-raw when needed.
+    Raw,
 }
 
 impl Proto {
@@ -48,7 +75,7 @@ impl Proto {
         match self {
             Proto::Tcp => 6,
             Proto::Udp => 17,
-            Proto::Icmp => 1,
+            Proto::Icmp | Proto::Raw => 1,
         }
     }
 }
@@ -231,6 +258,9 @@ impl Inet {
             };
             made.push((i, h));
         }
+        if self.v6 && local.addr.is_none() {
+            net.v6_any.extend(made.iter().copied());
+        }
         st.sock = Sock::Each(made.clone());
         Ok(made)
     }
@@ -378,6 +408,18 @@ impl Inet {
             if packet.len() < 8 || packet[0] != echo {
                 return Err(EINVAL);
             }
+        } else if self.proto == Proto::Raw {
+            if packet.len() < 8 {
+                return Err(EINVAL);
+            }
+            // Replies come to the identifier the program put in its first echo request.
+            let mut st = self.st.lock();
+            if st.local.is_none() {
+                let id = u16::from_be_bytes([packet[4], packet[5]]);
+                let mut net = NET.lock();
+                let port = net.alloc_port(1, id)?;
+                (st.local, st.owns_port) = (Some(IpListenEndpoint { addr: None, port }), true);
+            }
         } else if data.len() > UDP_MAX {
             return Err(EMSGSIZE);
         }
@@ -404,7 +446,9 @@ impl Inet {
                     }
                 }
                 _ => {
-                    packet[4..6].copy_from_slice(&st.local.unwrap().port.to_be_bytes());
+                    if self.proto == Proto::Icmp {
+                        packet[4..6].copy_from_slice(&st.local.unwrap().port.to_be_bytes());
+                    }
                     let s = sockets.get_mut::<icmp::Socket>(h);
                     match s.send_slice(&packet, dst.addr) {
                         Err(icmp::SendError::BufferFull) => return None,
@@ -427,7 +471,9 @@ impl Inet {
                 Err(e) => return Some(Err(e)),
             };
             for (i, h) in socks {
-                let sockets = &mut net.ifaces[i].sockets;
+                let iface = &mut net.ifaces[i];
+                let own_v4 = iface.iface.ipv4_addr().unwrap_or(Ipv4Addr::LOCALHOST);
+                let sockets = &mut iface.sockets;
                 loop {
                     let (data, from) = match self.proto {
                         Proto::Udp => {
@@ -445,8 +491,12 @@ impl Inet {
                             }
                         }
                     };
+                    let data = match (self.proto, from.addr) {
+                        (Proto::Raw, IpAddress::Ipv4(src)) => with_ipv4_header(&data, src, own_v4),
+                        _ => data,
+                    };
                     let wanted = st.peer.is_none_or(|p| {
-                        p.addr == from.addr && (p.port == from.port || self.proto == Proto::Icmp)
+                        p.addr == from.addr && (p.port == from.port || self.proto != Proto::Udp)
                     });
                     if self.proto == Proto::Udp && (!peek || !wanted) {
                         let _ = sockets.get_mut::<udp::Socket>(h).recv();
@@ -489,6 +539,7 @@ impl Drop for Inet {
                 Sock::Each(v) => {
                     for (i, h) in v {
                         net.ifaces[i].sockets.remove(h);
+                        net.v6_any.remove(&(i, h));
                     }
                 }
             }
@@ -548,7 +599,7 @@ impl Socket for Inet {
             _ => return Err(EINVAL),
         }
         let local = self.local(&mut st, &mut net)?;
-        st.sock = Sock::Listen(net.add_listener(local, backlog));
+        st.sock = Sock::Listen(net.add_listener(local, backlog, self.v6));
         Ok(())
     }
 
@@ -675,7 +726,11 @@ impl Socket for Inet {
         let int = |v: i32| Ok(v.to_le_bytes().to_vec());
         let mut st = self.st.lock();
         match (level, opt) {
-            (SOL_SOCKET, SO_TYPE) => int(if self.proto == Proto::Tcp { 1 } else { 2 }),
+            (SOL_SOCKET, SO_TYPE) => int(match self.proto {
+                Proto::Tcp => 1,
+                Proto::Raw => 3,
+                _ => 2,
+            }),
             (SOL_SOCKET, SO_ERROR) => {
                 let mut net = NET.lock();
                 Self::tcp_state(&mut st, &mut net);
@@ -687,10 +742,11 @@ impl Socket for Inet {
             (SOL_SOCKET, SO_PROTOCOL) => int(match self.proto {
                 Proto::Tcp => IPPROTO_TCP,
                 Proto::Udp => IPPROTO_UDP,
-                Proto::Icmp if self.v6 => IPPROTO_ICMPV6,
-                Proto::Icmp => IPPROTO_ICMP,
+                Proto::Icmp | Proto::Raw if self.v6 => IPPROTO_ICMPV6,
+                Proto::Icmp | Proto::Raw => IPPROTO_ICMP,
             } as i32),
-            (SOL_SOCKET | IPPROTO_IP | IPPROTO_TCP | IPPROTO_UDP | IPPROTO_IPV6, _) => {
+            (SOL_SOCKET | IPPROTO_IP | IPPROTO_TCP | IPPROTO_UDP | IPPROTO_IPV6, _)
+            | (IPPROTO_ICMPV6 | SOL_RAW, _) => {
                 Ok(st.opts.get(&(level, opt)).cloned().unwrap_or(vec![0; 4]))
             }
             _ => Err(ENOPROTOOPT),
@@ -704,7 +760,13 @@ impl Socket for Inet {
         const TCP_NODELAY: usize = 1;
         if !matches!(
             level,
-            SOL_SOCKET | IPPROTO_IP | IPPROTO_TCP | IPPROTO_UDP | IPPROTO_IPV6
+            SOL_SOCKET
+                | IPPROTO_IP
+                | IPPROTO_TCP
+                | IPPROTO_UDP
+                | IPPROTO_IPV6
+                | IPPROTO_ICMPV6
+                | SOL_RAW
         ) {
             return Err(ENOPROTOOPT);
         }

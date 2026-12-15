@@ -11,7 +11,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use smoltcp::iface::{
-    Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
+    self, Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
 };
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, tcp};
@@ -21,7 +21,7 @@ use smoltcp::wire::{
 };
 
 use crate::sync::Lock;
-use crate::syscall::errno::EADDRINUSE;
+use crate::syscall::errno::{EADDRINUSE, EEXIST, ENOMEM};
 use crate::wait::{self, WaitQueue};
 use crate::{arch, drivers, sched};
 
@@ -142,8 +142,6 @@ pub struct Iface {
     phy: Phy,
     pub sockets: SocketSet<'static>,
     pub up: bool,
-    /// Default IPv4 router reached through this interface.
-    pub gateway: Option<Ipv4Addr>,
     dhcp: Option<SocketHandle>,
 }
 
@@ -164,7 +162,9 @@ impl Iface {
 /// A listening TCP socket: smoltcp sockets waiting in Listen on each interface, and the
 /// connections they turned into, waiting for accept.
 pub struct Listener {
-    endpoint: IpListenEndpoint,
+    pub endpoint: IpListenEndpoint,
+    /// Whether an IPv6 socket listens (it matters only for the any address).
+    pub v6: bool,
     ifaces: Vec<usize>,
     pub backlog: usize,
     pool: Vec<(usize, SocketHandle)>,
@@ -175,7 +175,10 @@ pub struct Listener {
 /// in the handshake at once.
 const POOL: usize = 4;
 /// TCP buffer sizes: the receive window and how much a send can queue.
-const TCP_BUF: usize = 64 * 1024;
+// shortcut: under 64 KiB, so no window scaling. With it, smoltcp 0.14 rounds the window it
+// advertises, drops the byte past it, and its zero-window probes skip that byte: the
+// connection wedges. Raise past 64 KiB (for fast long-distance links) once that is fixed.
+const TCP_BUF: usize = 65535;
 /// How long a closed connection may take to say goodbye before it is reset.
 const LINGER_US: u64 = 60_000_000;
 pub const LO: usize = 0;
@@ -191,7 +194,22 @@ pub struct Net {
     orphans: Vec<(usize, SocketHandle, u64)>,
     /// DNS servers learned by DHCP.
     pub dns: Vec<Ipv4Addr>,
+    /// IPv4 routes through routers; each card's own network needs none.
+    // shortcut: IPv4 only, as cards get no IPv6 addresses yet (no SLAAC or DHCPv6).
+    pub routes: Vec<Route>,
+    /// UDP and ICMP sockets of IPv6 sockets bound to the any address, which smoltcp keeps
+    /// without an address family.
+    pub v6_any: BTreeSet<(usize, SocketHandle)>,
 }
+
+pub struct Route {
+    pub dst: Ipv4Cidr,
+    pub gw: Ipv4Addr,
+    pub iface: usize,
+}
+
+/// Routes per interface: smoltcp's table size (the iface-max-route-count feature).
+const MAX_ROUTES: usize = 16;
 
 pub static NET: Lock<Net> = Lock::new(Net {
     ifaces: Vec::new(),
@@ -201,6 +219,8 @@ pub static NET: Lock<Net> = Lock::new(Net {
     next_listener: 1,
     orphans: Vec::new(),
     dns: Vec::new(),
+    routes: Vec::new(),
+    v6_any: BTreeSet::new(),
 });
 
 /// Woken whenever a poll may have changed some socket's state.
@@ -244,7 +264,6 @@ impl Net {
             phy,
             sockets: SocketSet::new(Vec::new()),
             up: true,
-            gateway: None,
             dhcp: None,
         });
         self.ifaces.len() - 1
@@ -277,13 +296,56 @@ impl Net {
         }
     }
 
+    /// Replaces interface `n`'s default route (DHCP's router).
     pub fn set_gateway(&mut self, n: usize, gw: Option<Ipv4Addr>) {
-        let routes = self.ifaces[n].iface.routes_mut();
-        routes.remove_default_ipv4_route();
+        self.remove_routes(|r| r.iface == n && r.dst.prefix_len() == 0);
         if let Some(gw) = gw {
-            let _ = routes.add_default_ipv4_route(gw);
+            let _ = self.add_route(Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0), gw, n);
         }
-        self.ifaces[n].gateway = gw;
+    }
+
+    /// Adds a route to network `dst` through router `gw`, on interface `n`.
+    pub fn add_route(&mut self, dst: Ipv4Cidr, gw: Ipv4Addr, n: usize) -> Result<(), usize> {
+        if self.routes.iter().any(|r| r.dst == dst && r.gw == gw) {
+            return Err(EEXIST);
+        }
+        if self.routes.iter().filter(|r| r.iface == n).count() >= MAX_ROUTES {
+            return Err(ENOMEM);
+        }
+        self.routes.push(Route { dst, gw, iface: n });
+        self.sync_routes(n);
+        Ok(())
+    }
+
+    /// Removes the routes `which` picks; returns how many.
+    pub fn remove_routes(&mut self, which: impl Fn(&Route) -> bool) -> usize {
+        let before = self.routes.len();
+        self.routes.retain(|r| !which(r));
+        for n in 0..self.ifaces.len() {
+            self.sync_routes(n);
+        }
+        before - self.routes.len()
+    }
+
+    /// Gives smoltcp interface `n`'s routes: it picks the router for each packet.
+    fn sync_routes(&mut self, n: usize) {
+        let mine = self
+            .routes
+            .iter()
+            .filter(|r| r.iface == n)
+            .map(|r| iface::Route {
+                cidr: IpCidr::Ipv4(r.dst),
+                via_router: IpAddress::Ipv4(r.gw),
+                preferred_until: None,
+                expires_at: None,
+            });
+        let mine: Vec<_> = mine.collect();
+        self.ifaces[n].iface.routes_mut().update(|t| {
+            t.clear();
+            for r in mine {
+                let _ = t.push(r);
+            }
+        });
     }
 
     /// Starts DHCP on every card.
@@ -341,22 +403,31 @@ impl Net {
         if loopback || self.ifaces.iter().any(|i| i.iface.has_ip_addr(dst)) {
             return Some(LO);
         }
-        // A card on dst's network, else the first with a router for its family.
-        // shortcut: no routing table beyond one default route per card.
-        let cards = || (1..self.ifaces.len()).filter(|&i| self.ifaces[i].up);
-        let on_link = |i: usize| {
-            self.ifaces[i]
-                .iface
-                .ip_addrs()
-                .iter()
-                .any(|c| c.contains_addr(&dst))
-        };
-        cards().find(|&i| on_link(i)).or_else(|| {
-            cards().find(|&i| match dst {
-                IpAddress::Ipv4(_) => self.ifaces[i].gateway.is_some(),
-                IpAddress::Ipv6(_) => false,
-            })
-        })
+        // The most specific match among the cards' own networks and the routes; a card's
+        // own network wins a tie.
+        let up = |i: usize| i != LO && self.ifaces[i].up;
+        let on_link = (0..self.ifaces.len()).filter(|&i| up(i)).flat_map(|i| {
+            let own = self.ifaces[i].iface.ip_addrs().iter();
+            own.filter(|c| c.contains_addr(&dst))
+                .map(move |c| (c.prefix_len(), i))
+        });
+        let routed = self
+            .routes
+            .iter()
+            .filter(|r| up(r.iface))
+            .filter_map(|r| match dst {
+                IpAddress::Ipv4(a) if r.dst.contains_addr(&a) => {
+                    Some((r.dst.prefix_len(), r.iface))
+                }
+                _ => None,
+            });
+        let mut best: Option<(u8, usize)> = None;
+        for (len, i) in on_link.chain(routed) {
+            if best.is_none_or(|b| len > b.0) {
+                best = Some((len, i));
+            }
+        }
+        best.map(|b| b.1)
     }
 
     /// Interfaces a socket bound to `addr` hears on.
@@ -397,12 +468,13 @@ impl Net {
         self.ifaces[i].sockets.get_mut::<tcp::Socket>(h)
     }
 
-    pub fn add_listener(&mut self, endpoint: IpListenEndpoint, backlog: usize) -> u64 {
+    pub fn add_listener(&mut self, endpoint: IpListenEndpoint, backlog: usize, v6: bool) -> u64 {
         let id = self.next_listener;
         self.next_listener += 1;
         let ifaces = self.ifaces_for(endpoint.addr);
         let l = Listener {
             endpoint,
+            v6,
             ifaces,
             backlog,
             pool: Vec::new(),

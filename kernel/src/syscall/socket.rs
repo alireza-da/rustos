@@ -70,8 +70,9 @@ pub fn socket(domain: usize, ty: usize, protocol: usize) -> Result {
                 (STREAM, 0 | inet::IPPROTO_TCP) => Proto::Tcp,
                 (DGRAM, 0 | inet::IPPROTO_UDP) => Proto::Udp,
                 (DGRAM, p) if p == icmp => Proto::Icmp,
-                // shortcut: no raw sockets; ping falls back to an ICMP datagram socket.
-                (RAW, _) => return Err(EPERM),
+                (RAW, p) if p == icmp => Proto::Raw,
+                // shortcut: raw sockets for ICMP only.
+                (RAW, _) => return Err(EPROTONOSUPPORT),
                 (STREAM | DGRAM, _) => return Err(EPROTONOSUPPORT),
                 _ => return Err(ESOCKTNOSUPPORT),
             };

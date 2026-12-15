@@ -73,6 +73,33 @@ pub fn mcfg() -> Option<(u64, u8, u8)> {
         .map(|e| (u64_at(e, 0), e[10], e[11]))
 }
 
+/// The MADT's interrupt controller entries, each starting with its type and length.
+fn madt() -> impl Iterator<Item = &'static [u8]> {
+    let mut rest = table(b"APIC").and_then(|t| t.get(44..)).unwrap_or(&[]);
+    core::iter::from_fn(move || {
+        let len = *rest.get(1)? as usize;
+        let (e, tail) = rest.split_at_checked(len.max(2))?;
+        rest = tail;
+        Some(e)
+    })
+}
+
+/// The I/O APIC whose inputs start nearest below `gsi`: (MMIO address, first GSI).
+pub fn ioapic_for(gsi: u32) -> Option<(u64, u32)> {
+    madt()
+        .filter(|e| e[0] == 1 && e.len() >= 12)
+        .map(|e| (u32_at(e, 4) as u64, u32_at(e, 8)))
+        .filter(|&(_, base)| base <= gsi)
+        .max_by_key(|&(_, base)| base)
+}
+
+/// Where ISA IRQ `irq` really arrives: (GSI, MPS polarity and trigger flags).
+pub fn irq_override(irq: u8) -> Option<(u32, u16)> {
+    madt()
+        .find(|e| e[0] == 2 && e.len() >= 10 && e[3] == irq)
+        .map(|e| (u32_at(e, 4), u16::from_le_bytes([e[8], e[9]])))
+}
+
 /// SLP_TYPa and SLP_TYPb for the S5 (soft off) state: the `\_S5` package in the DSDT.
 fn s5(dsdt: &[u8]) -> Option<(u16, u16)> {
     let aml = &dsdt[36..];

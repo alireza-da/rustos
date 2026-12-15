@@ -37,6 +37,7 @@ const IFF_LOOPBACK: u16 = 0x8;
 const IFF_RUNNING: u16 = 0x40;
 const IFF_MULTICAST: u16 = 0x1000;
 const RTF_GATEWAY: u16 = 0x2;
+const RTF_HOST: u16 = 0x4;
 const ARPHRD_ETHER: u16 = 1;
 const ARPHRD_LOOPBACK: u16 = 772;
 
@@ -125,7 +126,10 @@ pub fn ifreq(cmd: usize, req: &mut [u8; IFREQ]) -> Result<bool, usize> {
             s[..4].copy_from_slice(&int(v));
             Some(s)
         }
-        SIOCGIFMAP => Some([0; 16]),
+        SIOCGIFMAP => {
+            req[16..].fill(0); // struct ifmap fills the whole 24-byte union
+            return Ok(true);
+        }
         SIOCSIFFLAGS => {
             let up = u16::from_le_bytes([data[0], data[1]]) & IFF_UP != 0;
             // shortcut: lo stays up.
@@ -183,8 +187,8 @@ pub fn ifconf() -> Vec<[u8; IFREQ]> {
         .collect()
 }
 
-/// SIOCADDRT/SIOCDELRT. Only default routes change anything: each card has at most one,
-/// and routes to its own network exist while it has an address.
+/// SIOCADDRT/SIOCDELRT: routes through routers. Routes to a card's own network exist while
+/// it has an address.
 pub fn route(
     add: bool,
     dst: Ipv4Addr,
@@ -200,28 +204,32 @@ pub fn route(
             dev.is_none_or(|d| d == n) && v4(net, n).is_some_and(|c| c.contains_addr(&a))
         })
     };
-    if !dst.is_unspecified() || !mask.is_unspecified() {
-        // shortcut: no routes to other networks; only a card's own network is accepted.
-        let own =
-            on_link(&net, dst).is_some_and(|n| v4(&net, n).is_some_and(|c| c.netmask() == mask));
-        return if own { Ok(()) } else { Err(EOPNOTSUPP) };
+    let mask = u32::from(if flags & RTF_HOST != 0 {
+        Ipv4Addr::BROADCAST
+    } else {
+        mask
+    });
+    if mask.leading_ones() != mask.count_ones() || u32::from(dst) & !mask != 0 {
+        return Err(EINVAL);
     }
-    if add {
-        if flags & RTF_GATEWAY == 0 {
+    let cidr = Ipv4Cidr::new(dst, mask.count_ones() as u8);
+    let own = on_link(&net, dst).is_some_and(|n| v4(&net, n).is_some_and(|c| c.network() == cidr));
+    if flags & RTF_GATEWAY == 0 || gw.is_unspecified() && !add {
+        if own {
+            return Ok(()); // a card's own network: there while it has the address
+        }
+        if add {
+            // shortcut: no device routes to other networks (smoltcp only reaches
+            // neighbours on its own networks).
             return Err(EOPNOTSUPP);
         }
-        let n = on_link(&net, gw).ok_or(ENETUNREACH)?;
-        net.set_gateway(n, Some(gw));
-    } else {
-        let has = |n: usize| {
-            net.ifaces[n]
-                .gateway
-                .is_some_and(|g| gw.is_unspecified() || g == gw)
-        };
-        let n = (1..net.ifaces.len())
-            .find(|&n| dev.is_none_or(|d| d == n) && has(n))
-            .ok_or(ESRCH)?;
-        net.set_gateway(n, None);
     }
-    Ok(())
+    if add {
+        let n = on_link(&net, gw).ok_or(ENETUNREACH)?;
+        return net.add_route(cidr, gw, n);
+    }
+    let gone = net.remove_routes(|r| {
+        r.dst == cidr && (gw.is_unspecified() || r.gw == gw) && dev.is_none_or(|d| d == r.iface)
+    });
+    if gone == 0 { Err(ESRCH) } else { Ok(()) }
 }

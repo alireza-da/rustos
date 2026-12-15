@@ -50,7 +50,9 @@ const BOOT_OK: &str = "reboot: Power down";
 const DISK_MB: u64 = 64;
 const PART_MB: u64 = 62;
 const FAT_MB: u64 = 48;
-const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// For the whole test, QEMU start to power-off: it only catches hangs (boot time is
+/// reported separately), so it allows for emulation and a busy host.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -70,9 +72,14 @@ fn try_main() -> Result {
         Some("run") => {
             let iso = build(release)?;
             fresh_disks(&iso)?;
+            host_servers()?;
             sh(&mut qemu(&iso, uefi))
         }
-        Some("test") => boot_test(&build(release)?),
+        Some("test") => {
+            let iso = build(release)?;
+            host_servers()?;
+            boot_test(&iso)
+        }
         _ => Err("usage: cargo xtask <build|run|test> [--release] [--uefi]".into()),
     }
 }
@@ -207,6 +214,8 @@ fn root_tree(dir: &Path, root: &Path, hello: &Path, glibc_hello: &Path) -> Resul
     symlink("../proc/net/pnp", dir.join("etc/resolv.conf"))?;
     fs::set_permissions(dir.join("tmp"), fs::Permissions::from_mode(0o1777))?;
     fs::copy(root.join("rootfs/init"), dir.join("sbin/init"))?;
+    // Executable whatever the checkout kept (git on Windows records no modes).
+    fs::set_permissions(dir.join("sbin/init"), fs::Permissions::from_mode(0o755))?;
     fs::copy(BUSYBOX, dir.join("bin/busybox"))
         .map_err(|e| format!("{BUSYBOX}: {e} (install the busybox-static package)"))?;
     fs::copy(hello, dir.join("bin/hello"))?;
@@ -453,6 +462,96 @@ fn qemu(iso: &Path, uefi: bool) -> Command {
         q.args(["-bios", OVMF]);
     }
     q
+}
+
+/// What the guest reaches on the host, as 10.0.N.2:port (QEMU user networking forwards
+/// its router address to the host's loopback): HTTP serving busybox, and DNS answering
+/// DNS_NAME with DNS_ADDR.
+const HTTP_PORT: u16 = 18080;
+const DNS_PORT: u16 = 15353;
+const DNS_NAME: &str = "rustos.test";
+const DNS_ADDR: [u8; 4] = [10, 9, 8, 7];
+
+fn host_servers() -> Result {
+    use std::net::{TcpListener, UdpSocket};
+    let http = TcpListener::bind(("127.0.0.1", HTTP_PORT))
+        .map_err(|e| format!("HTTP server on port {HTTP_PORT}: {e}"))?;
+    thread::spawn(move || {
+        for conn in http.incoming().flatten() {
+            thread::spawn(move || {
+                let mut reader = BufReader::new(&conn);
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                // The headers, up to the blank line.
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let reply = match request.split_whitespace().nth(1) {
+                    Some("/busybox") => fs::read(BUSYBOX).ok(),
+                    _ => None,
+                };
+                let mut conn = &conn;
+                let _ = match reply {
+                    Some(body) => write!(
+                        conn,
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .and_then(|()| conn.write_all(&body)),
+                    None => conn.write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+                };
+            });
+        }
+    });
+    let dns = UdpSocket::bind(("127.0.0.1", DNS_PORT))
+        .map_err(|e| format!("DNS server on port {DNS_PORT}: {e}"))?;
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = dns.recv_from(&mut buf) {
+            if let Some(reply) = dns_reply(&buf[..n]) {
+                let _ = dns.send_to(&reply, from);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Answers a one-question DNS query: DNS_NAME's A record, nothing else.
+fn dns_reply(q: &[u8]) -> Option<Vec<u8>> {
+    // Header (12 bytes), then the name as length-prefixed labels, then type and class.
+    let mut at = 12;
+    let mut labels = Vec::new();
+    while *q.get(at)? != 0 {
+        let len = q[at] as usize;
+        labels.push(std::str::from_utf8(q.get(at + 1..at + 1 + len)?).ok()?);
+        at += 1 + len;
+    }
+    let question = q.get(12..at + 5)?;
+    let qtype = u16::from_be_bytes([q[at + 1], q[at + 2]]);
+    let known = labels.join(".").eq_ignore_ascii_case(DNS_NAME);
+    let answer = known && qtype == 1;
+    let mut r = Vec::from(&q[..2]); // the query's id
+    // Response, recursion desired and available; NXDOMAIN for unknown names.
+    r.extend([
+        0x81,
+        if known { 0x80 } else { 0x83 },
+        0,
+        1,
+        0,
+        answer as u8,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    r.extend(question);
+    if answer {
+        // Name (a pointer to the question's), type A, class IN, TTL 60, the address.
+        r.extend([0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        r.extend(DNS_ADDR);
+    }
+    Some(r)
 }
 
 /// Boots the ISO under BIOS and UEFI; passes only if the kernel reaches BOOT_OK on both.

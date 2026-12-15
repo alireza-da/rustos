@@ -12,6 +12,10 @@ pub const PIC_BASE: u8 = 0x20;
 pub const TIMER_VECTOR: u8 = 0x30;
 /// Every device interrupt (MSI): it only wakes the CPU, as drivers poll for completions.
 pub const DEVICE_VECTOR: u8 = 0x40;
+/// Every legacy (INTx) device interrupt. Level-triggered ones must not share a vector with
+/// edge-triggered MSI: coalesced in the local APIC, the I/O APIC never hears the EOI and
+/// the line stays blocked.
+pub const INTX_VECTOR: u8 = 0x41;
 /// Stops a CPU for good (another CPU panicked).
 pub const HALT_VECTOR: u8 = 0xF0;
 /// Drops this CPU's cached user translations (see `paging::flush_tlb`).
