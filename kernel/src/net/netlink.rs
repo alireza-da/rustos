@@ -2,18 +2,18 @@
 //! addresses and routes, and change addresses, routes and whether an interface is up.
 //! Requests are answered as they are sent; the replies wait to be received.
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use smoltcp::wire::{IpAddress, IpCidr, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
+use smoltcp::wire::{IpAddress, IpCidr, Ipv6Address};
 
-use super::stack::{LO, NET, Net};
+use super::stack::{self, LO, NET, Net};
 use super::unix::block;
 use super::{MSG_PEEK, Received, SOL_SOCKET, Socket, ifreq};
 use crate::file::{OpenFile, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, Stream};
@@ -152,13 +152,6 @@ fn index_of(net: &Net, index: u32) -> Result<usize, usize> {
         .ok_or(ENODEV)
 }
 
-fn v6_network(c: Ipv6Cidr) -> Ipv6Address {
-    let mask = u128::MAX
-        .checked_shl(128 - c.prefix_len() as u32)
-        .unwrap_or(0);
-    Ipv6Address::from_bits(c.address().to_bits() & mask)
-}
-
 fn link(net: &Net, n: usize, req: &Req, flags: u16) -> Vec<u8> {
     let i = &net.ifaces[n];
     let (kind, mac, brd) = match i.mac() {
@@ -201,8 +194,6 @@ fn addrs(net: &Net, n: usize, family: u8, req: &Req, out: &mut Vec<Vec<u8>>) {
         body[2] = IFA_F_PERMANENT;
         body[4..8].copy_from_slice(&i.index.to_le_bytes());
         let msg = match *c {
-            // lo also holds the cards' IPv4 addresses, which are theirs to list.
-            IpCidr::Ipv4(c) if n == LO && !c.address().is_loopback() => continue,
             IpCidr::Ipv4(c) if family != AF_INET6 => {
                 body[0] = AF_INET;
                 body[3] = if n == LO {
@@ -240,25 +231,32 @@ fn addrs(net: &Net, n: usize, family: u8, req: &Req, out: &mut Vec<Vec<u8>>) {
 }
 
 /// A route in the main table, as struct rtmsg and its attributes.
-struct Route<'a> {
-    family: u8,
-    dst: &'a [u8],
-    dst_len: u8,
-    gw: Option<&'a [u8]>,
-    src: Option<&'a [u8]>,
+struct Route {
+    dst: IpCidr,
+    gw: Option<IpAddress>,
+    src: Option<IpAddress>,
     proto: u8,
     scope: u8,
     oif: u32,
-    metric: Option<u32>,
+}
+
+fn octets(a: IpAddress) -> Vec<u8> {
+    match a {
+        IpAddress::Ipv4(a) => a.octets().to_vec(),
+        IpAddress::Ipv6(a) => a.octets().to_vec(),
+    }
 }
 
 fn route_msg(r: Route, req: &Req) -> Vec<u8> {
+    let v6 = matches!(r.dst, IpCidr::Ipv6(_));
+    let family = if v6 { AF_INET6 } else { AF_INET };
+    let (len, table) = (r.dst.prefix_len(), RT_TABLE_MAIN);
     let body = [
-        r.family,
-        r.dst_len,
+        family,
+        len,
         0,
         0,
-        RT_TABLE_MAIN,
+        table,
         r.proto,
         r.scope,
         RTN_UNICAST,
@@ -269,95 +267,85 @@ fn route_msg(r: Route, req: &Req) -> Vec<u8> {
     ];
     let mut m = Msg::new(RTM_NEWROUTE, NLM_F_MULTI, req, &body)
         .attr(RTA_TABLE, &(RT_TABLE_MAIN as u32).to_le_bytes());
-    if r.dst_len > 0 {
-        m = m.attr(RTA_DST, r.dst);
+    if len > 0 {
+        m = m.attr(RTA_DST, &octets(r.dst.address()));
     }
-    if let Some(m2) = r.metric {
-        m = m.attr(RTA_PRIORITY, &m2.to_le_bytes());
+    if v6 {
+        // As in Linux: 256 for a network, 1024 through a router.
+        let metric: u32 = if r.gw.is_some() { 1024 } else { 256 };
+        m = m.attr(RTA_PRIORITY, &metric.to_le_bytes());
     }
     if let Some(gw) = r.gw {
-        m = m.attr(RTA_GATEWAY, gw);
+        m = m.attr(RTA_GATEWAY, &octets(gw));
     }
     if let Some(src) = r.src {
-        m = m.attr(RTA_PREFSRC, src);
+        m = m.attr(RTA_PREFSRC, &octets(src));
     }
     m.attr(RTA_OIF, &r.oif.to_le_bytes()).done()
 }
 
 /// The main table's routes of `family` (0: all) through interface `n`: its own networks,
-/// and routes through routers.
+/// routes through routers, and SLAAC's default route.
 fn routes(net: &Net, n: usize, family: u8, req: &Req, out: &mut Vec<Vec<u8>>) {
     let i = &net.ifaces[n];
     if !i.up {
         return;
     }
-    let v4 = family != AF_INET6 && n != LO;
-    let v6 = family != AF_INET;
+    let wanted = |a: IpAddress| match a {
+        IpAddress::Ipv4(_) => family != AF_INET6 && n != LO,
+        IpAddress::Ipv6(_) => family != AF_INET,
+    };
+    let mut done = Vec::new();
     for c in i.iface.ip_addrs() {
-        match *c {
-            IpCidr::Ipv4(c) if v4 && c.prefix_len() < 32 => out.push(route_msg(
-                Route {
-                    family: AF_INET,
-                    dst: &c.network().address().octets(),
-                    dst_len: c.prefix_len(),
-                    gw: None,
-                    src: Some(&c.address().octets()),
-                    proto: RTPROT_KERNEL,
-                    scope: RT_SCOPE_LINK,
-                    oif: i.index,
-                    metric: None,
-                },
-                req,
-            )),
-            IpCidr::Ipv6(c) if v6 => out.push(route_msg(
-                Route {
-                    family: AF_INET6,
-                    dst: &v6_network(c).octets(),
-                    dst_len: c.prefix_len(),
-                    gw: None,
-                    src: None,
-                    proto: RTPROT_KERNEL,
-                    scope: RT_SCOPE_UNIVERSE,
-                    oif: i.index,
-                    metric: Some(256),
-                },
-                req,
-            )),
-            _ => {}
+        let network = IpCidr::new(stack::network(*c), c.prefix_len());
+        let host = matches!(c, IpCidr::Ipv4(c) if c.prefix_len() == 32);
+        // One route per network, however many of the card's addresses are on it.
+        if host || !wanted(c.address()) || done.contains(&network) {
+            continue;
         }
+        done.push(network);
+        let v4 = matches!(c, IpCidr::Ipv4(_));
+        let route = Route {
+            dst: network,
+            gw: None,
+            src: v4.then_some(c.address()),
+            proto: RTPROT_KERNEL,
+            scope: if v4 { RT_SCOPE_LINK } else { RT_SCOPE_UNIVERSE },
+            oif: i.index,
+        };
+        out.push(route_msg(route, req));
     }
-    for r in net.routes.iter().filter(|r| v4 && r.iface == n) {
-        out.push(route_msg(
-            Route {
-                family: AF_INET,
-                dst: &r.dst.address().octets(),
-                dst_len: r.dst.prefix_len(),
-                gw: Some(&r.gw.octets()),
-                src: None,
-                proto: RTPROT_BOOT,
-                scope: RT_SCOPE_UNIVERSE,
-                oif: i.index,
-                metric: None,
-            },
-            req,
-        ));
+    let mine = |dst: IpCidr, gw: IpAddress| {
+        net.routes
+            .iter()
+            .any(|r| r.iface == n && r.dst == dst && r.gw == gw)
+    };
+    for r in net
+        .routes
+        .iter()
+        .filter(|r| r.iface == n && wanted(r.dst.address()))
+    {
+        let route = Route {
+            dst: r.dst,
+            gw: Some(r.gw),
+            src: None,
+            proto: RTPROT_BOOT,
+            scope: RT_SCOPE_UNIVERSE,
+            oif: i.index,
+        };
+        out.push(route_msg(route, req));
     }
-    let default = i.iface.routes().get_default_ipv6_route();
-    if let Some(IpAddress::Ipv6(gw)) = default.filter(|_| v6).map(|r| r.via_router) {
-        out.push(route_msg(
-            Route {
-                family: AF_INET6,
-                dst: &[],
-                dst_len: 0,
-                gw: Some(&gw.octets()),
-                src: None,
-                proto: RTPROT_RA,
-                scope: RT_SCOPE_UNIVERSE,
-                oif: i.index,
-                metric: Some(1024),
-            },
-            req,
-        ));
+    let slaac = i.iface.routes().get_default_ipv6_route();
+    if let Some(r) = slaac.filter(|r| wanted(r.via_router) && !mine(r.cidr, r.via_router)) {
+        let route = Route {
+            dst: r.cidr,
+            gw: Some(r.via_router),
+            src: None,
+            proto: RTPROT_RA,
+            scope: RT_SCOPE_UNIVERSE,
+            oif: i.index,
+        };
+        out.push(route_msg(route, req));
     }
 }
 
@@ -410,17 +398,39 @@ fn set_link(req: &Req) -> Result<(), usize> {
         0 => u32::MAX, // older programs: every flag
         c => c,
     };
-    // shortcut: lo stays up, as with SIOCSIFFLAGS.
-    if change & IFF_UP != 0 && n != LO {
-        net.ifaces[n].up = flags & IFF_UP != 0;
+    if change & IFF_UP != 0 {
+        net.set_up(n, flags & IFF_UP != 0);
     }
     Ok(())
+}
+
+/// An address of `family` in netlink's form.
+fn ip_of(family: u8, d: &[u8]) -> Option<IpAddress> {
+    match (family, d.len()) {
+        (AF_INET, 4) => Some(IpAddress::v4(d[0], d[1], d[2], d[3])),
+        (AF_INET6, 16) => Some(IpAddress::Ipv6(Ipv6Address::from_octets(
+            d.try_into().unwrap(),
+        ))),
+        _ => None,
+    }
+}
+
+/// The longest prefix of `family`; EAFNOSUPPORT for others.
+fn max_prefix(family: u8) -> Result<u8, usize> {
+    match family {
+        AF_INET => Ok(32),
+        AF_INET6 => Ok(128),
+        _ => Err(EAFNOSUPPORT),
+    }
 }
 
 /// RTM_NEWADDR/RTM_DELADDR.
 fn set_addr(req: &Req) -> Result<(), usize> {
     let body = req.body.get(..8).ok_or(EINVAL)?;
     let (family, prefix) = (body[0], body[1]);
+    if prefix > max_prefix(family)? {
+        return Err(EINVAL);
+    }
     let mut addr = None;
     for (ty, data) in attrs(&req.body[8..]) {
         // IFA_LOCAL is the address itself; IFA_ADDRESS is it too, unless point-to-point.
@@ -428,80 +438,115 @@ fn set_addr(req: &Req) -> Result<(), usize> {
             addr = Some(data);
         }
     }
-    let addr = addr.ok_or(EINVAL)?;
-    let add = req.ty == RTM_NEWADDR;
+    let a = addr.and_then(|d| ip_of(family, d)).ok_or(EINVAL)?;
     let mut net = NET.lock();
     let n = index_of(&net, u32_at(body, 4))?;
-    if n == LO {
-        return Err(EOPNOTSUPP); // shortcut: lo keeps 127.0.0.1 and ::1
-    }
-    match (family, addr.len()) {
-        (AF_INET, 4) if prefix <= 32 => {
-            let a = Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]);
-            let old = net.ifaces[n].iface.ipv4_addr();
-            let new = match add {
-                true if old == Some(a) => return Err(EEXIST),
-                // shortcut: one IPv4 address per card, so a new one replaces the old.
-                true => Some(Ipv4Cidr::new(a, prefix)),
-                false if old == Some(a) => None,
-                false => return Err(EADDRNOTAVAIL),
-            };
-            net.set_ipv4(n, new);
-            Ok(())
-        }
-        (AF_INET6, 16) if prefix <= 128 => {
-            let a = Ipv6Address::from_octets(addr.try_into().unwrap());
-            let iface = &mut net.ifaces[n].iface;
-            let had = iface.has_ip_addr(a);
-            let mut result = Ok(());
-            iface.update_ip_addrs(|v| match add {
-                true if had => result = Err(EEXIST),
-                true => {
-                    if v.push(IpCidr::Ipv6(Ipv6Cidr::new(a, prefix))).is_err() {
-                        result = Err(ENOMEM);
-                    }
-                }
-                false if had => v.retain(|c| c.address() != IpAddress::Ipv6(a)),
-                false => result = Err(EADDRNOTAVAIL),
-            });
-            result
-        }
-        (AF_INET | AF_INET6, _) => Err(EINVAL),
-        _ => Err(EAFNOSUPPORT),
+    match req.ty {
+        RTM_NEWADDR => net.add_addr(n, IpCidr::new(a, prefix)),
+        _ => net.del_addr(n, a),
     }
 }
 
-/// RTM_NEWROUTE/RTM_DELROUTE, as `route` does them with SIOCADDRT/SIOCDELRT.
+/// RTM_NEWROUTE/RTM_DELROUTE.
 fn set_route(req: &Req) -> Result<(), usize> {
     let body = req.body.get(..12).ok_or(EINVAL)?;
-    if body[0] != AF_INET {
-        return Err(EOPNOTSUPP); // shortcut: IPv6 has only the routes SLAAC learns
-    }
-    let dst_len = body[1];
-    if dst_len > 32 {
+    let (family, dst_len) = (body[0], body[1]);
+    if dst_len > max_prefix(family)? {
         return Err(EINVAL);
     }
-    let v4 = |d: &[u8]| (d.len() == 4).then(|| Ipv4Addr::new(d[0], d[1], d[2], d[3]));
-    let (mut dst, mut gw, mut oif) = (Ipv4Addr::UNSPECIFIED, None, None);
+    let mut dst = match family {
+        AF_INET => IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED),
+        _ => IpAddress::Ipv6(Ipv6Address::UNSPECIFIED),
+    };
+    let (mut gw, mut oif) = (None, None);
     for (ty, data) in attrs(&req.body[12..]) {
         match ty {
-            RTA_DST => dst = v4(data).ok_or(EINVAL)?,
-            RTA_GATEWAY => gw = Some(v4(data).ok_or(EINVAL)?),
+            RTA_DST => dst = ip_of(family, data).ok_or(EINVAL)?,
+            RTA_GATEWAY => gw = Some(ip_of(family, data).ok_or(EINVAL)?),
             RTA_OIF if data.len() == 4 => oif = Some(u32_at(data, 0)),
             _ => {}
         }
     }
-    let dev: Option<String> = match oif {
-        Some(index) => {
-            let net = NET.lock();
-            Some(net.ifaces[index_of(&net, index)?].name.clone())
-        }
-        None => None,
+    let mut net = NET.lock();
+    let dev = oif.map(|i| index_of(&net, i)).transpose()?;
+    net.change_route(req.ty == RTM_NEWROUTE, IpCidr::new(dst, dst_len), gw, dev)
+}
+
+/// Netlink groups (RTNLGRP_*) a socket can join to hear of changes; bit g-1 of nl_groups.
+const RTNLGRP_LINK: u32 = 1;
+const RTNLGRP_IPV4_IFADDR: u32 = 5;
+const RTNLGRP_IPV4_ROUTE: u32 = 7;
+const RTNLGRP_IPV6_IFADDR: u32 = 9;
+const RTNLGRP_IPV6_ROUTE: u32 = 11;
+const NETLINK_ADD_MEMBERSHIP: usize = 1;
+const NETLINK_DROP_MEMBERSHIP: usize = 2;
+
+/// Sockets that joined a group.
+static LISTENERS: IrqMutex<Vec<Weak<Netlink>>> = IrqMutex::new(Vec::new());
+
+/// Tells the sockets in each group what changed since the last call: interfaces,
+/// addresses and routes, found by comparing with what was reported then.
+pub fn notify(net: &mut Net) {
+    let req = Req {
+        ty: 0,
+        flags: 0,
+        seq: 0,
+        port: 0,
+        header: &[],
+        body: &[],
     };
-    let mask = Ipv4Addr::from(u32::MAX.checked_shl(32 - dst_len as u32).unwrap_or(0));
-    let flags = if gw.is_some() { ifreq::RTF_GATEWAY } else { 0 };
-    let gw = gw.unwrap_or(Ipv4Addr::UNSPECIFIED);
-    ifreq::route(req.ty == RTM_NEWROUTE, dst, gw, mask, flags, dev.as_deref())
+    let mut now = BTreeMap::new();
+    for n in 0..net.ifaces.len() {
+        let mut msgs = Vec::from([link(net, n, &req, 0)]);
+        addrs(net, n, 0, &req, &mut msgs);
+        routes(net, n, 0, &req, &mut msgs);
+        for m in msgs {
+            // An interface is known by its index (in its ifinfomsg); the rest by all they say.
+            let key = match u16::from_le_bytes([m[4], m[5]]) {
+                RTM_NEWLINK => [&m[4..6], &m[20..24]].concat(),
+                _ => m[4..].to_vec(),
+            };
+            now.insert(key, m);
+        }
+    }
+    let old = core::mem::replace(&mut net.reported, now);
+    for (k, m) in &net.reported {
+        if old.get(k) != Some(m) {
+            broadcast(m, false);
+        }
+    }
+    for (k, m) in &old {
+        if !net.reported.contains_key(k) {
+            broadcast(m, true);
+        }
+    }
+}
+
+/// Queues event `m` (a RTM_NEW* message; `del`: the object went away) for its group.
+fn broadcast(m: &[u8], del: bool) {
+    let ty = u16::from_le_bytes([m[4], m[5]]);
+    let group = match (ty, m[16]) {
+        (RTM_NEWLINK, _) => RTNLGRP_LINK,
+        (RTM_NEWADDR, AF_INET) => RTNLGRP_IPV4_IFADDR,
+        (RTM_NEWADDR, _) => RTNLGRP_IPV6_IFADDR,
+        (_, AF_INET) => RTNLGRP_IPV4_ROUTE,
+        _ => RTNLGRP_IPV6_ROUTE,
+    };
+    let mut m = m.to_vec();
+    m[4..6].copy_from_slice(&(ty + del as u16).to_le_bytes()); // RTM_DEL* follows RTM_NEW*
+    m[6..8].fill(0); // not part of a dump
+    let mut listeners = LISTENERS.lock();
+    listeners.retain(|l| l.strong_count() > 0);
+    for l in listeners.iter().filter_map(Weak::upgrade) {
+        let mut st = l.st.lock();
+        // shortcut: events past a full buffer are dropped, without Linux's ENOBUFS.
+        if st.groups & 1 << (group - 1) != 0 && st.queued < BUF {
+            st.queued += m.len();
+            st.replies.push_back(m.clone());
+            drop(st);
+            l.wq.wake_all();
+        }
+    }
 }
 
 /// Answers one request.
@@ -531,9 +576,14 @@ struct State {
     /// Datagrams waiting to be received.
     replies: VecDeque<Vec<u8>>,
     queued: usize,
+    /// Groups joined, bit g-1 for group g.
+    groups: u32,
+    /// Whether it is in LISTENERS.
+    listed: bool,
 }
 
 pub struct Netlink {
+    me: Weak<Netlink>,
     /// SOCK_RAW or SOCK_DGRAM; they behave the same.
     ty: usize,
     st: IrqMutex<State>,
@@ -542,15 +592,32 @@ pub struct Netlink {
 
 impl Netlink {
     pub fn new(ty: usize) -> Arc<Netlink> {
-        Arc::new(Netlink {
+        Arc::new_cyclic(|me| Netlink {
+            me: me.clone(),
             ty,
             st: IrqMutex::new(State {
                 port: 0,
                 replies: VecDeque::new(),
                 queued: 0,
+                groups: 0,
+                listed: false,
             }),
             wq: WaitQueue::new(),
         })
+    }
+
+    /// Changes the groups joined.
+    fn set_groups(&self, f: impl FnOnce(u32) -> u32) {
+        let first = {
+            let mut st = self.st.lock();
+            st.groups = f(st.groups);
+            let first = st.groups != 0 && !st.listed;
+            st.listed |= first;
+            first
+        };
+        if first {
+            LISTENERS.lock().push(self.me.clone());
+        }
     }
 
     /// Takes port id `want`, or (0) the process id, or else a free one.
@@ -582,11 +649,11 @@ impl Netlink {
 }
 
 /// A struct sockaddr_nl: family, pad, port id, multicast groups.
-fn sockaddr_nl(port: u32) -> Vec<u8> {
+fn sockaddr_nl(port: u32, groups: u32) -> Vec<u8> {
     let mut a = Vec::from(AF_NETLINK.to_le_bytes());
     a.extend([0, 0]);
     a.extend(port.to_le_bytes());
-    a.extend(0u32.to_le_bytes());
+    a.extend(groups.to_le_bytes());
     a
 }
 
@@ -611,10 +678,11 @@ impl Drop for Netlink {
 }
 
 impl Socket for Netlink {
-    // shortcut: no multicast groups (no events about changes); nl_groups is ignored.
     fn bind(&self, addr: &[u8]) -> Result<(), usize> {
         let port = parse(addr)?;
-        Self::bind_port(&mut self.st.lock(), port)
+        Self::bind_port(&mut self.st.lock(), port)?;
+        self.set_groups(|_| u32_at(addr, 8));
+        Ok(())
     }
 
     fn connect(&self, addr: &[u8], _nonblock: bool) -> Result<(), usize> {
@@ -703,8 +771,9 @@ impl Socket for Netlink {
             Some(Ok(Received {
                 len,
                 full,
-                from: Some(sockaddr_nl(0)),
+                from: Some(sockaddr_nl(0, 0)),
                 fds: Vec::new(),
+                cmsgs: Vec::new(),
             }))
         })
     }
@@ -714,11 +783,12 @@ impl Socket for Netlink {
     }
 
     fn name(&self) -> Vec<u8> {
-        sockaddr_nl(self.st.lock().port)
+        let st = self.st.lock();
+        sockaddr_nl(st.port, st.groups)
     }
 
     fn peer_name(&self) -> Result<Vec<u8>, usize> {
-        Ok(sockaddr_nl(0))
+        Ok(sockaddr_nl(0, 0))
     }
 
     fn getsockopt(&self, level: usize, opt: usize) -> Result<Vec<u8>, usize> {
@@ -738,11 +808,21 @@ impl Socket for Netlink {
         }
     }
 
-    // shortcut: buffer sizes and netlink options (extended acks, strict checking,
-    // groups) are accepted and ignored.
-    fn setsockopt(&self, level: usize, _opt: usize, _val: &[u8]) -> Result<(), usize> {
-        match level {
-            SOL_SOCKET | SOL_NETLINK => Ok(()),
+    // shortcut: buffer sizes and the other netlink options (extended acks, strict
+    // checking) are accepted and ignored, as are groups past 32.
+    fn setsockopt(&self, level: usize, opt: usize, val: &[u8]) -> Result<(), usize> {
+        match (level, opt) {
+            (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
+                let g = val.get(..4).ok_or(EINVAL)?;
+                let g = u32::from_le_bytes(g.try_into().unwrap());
+                if (1..=32).contains(&g) {
+                    let bit = 1 << (g - 1);
+                    let join = opt == NETLINK_ADD_MEMBERSHIP;
+                    self.set_groups(|old| if join { old | bit } else { old & !bit });
+                }
+                Ok(())
+            }
+            (SOL_SOCKET | SOL_NETLINK, _) => Ok(()),
             _ => Err(ENOPROTOOPT),
         }
     }

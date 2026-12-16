@@ -22,7 +22,9 @@ use smoltcp::wire::{
 };
 
 use crate::sync::Lock;
-use crate::syscall::errno::{EADDRINUSE, EEXIST, ENOMEM};
+use crate::syscall::errno::{
+    EADDRINUSE, EADDRNOTAVAIL, EBUSY, EEXIST, EINVAL, ENETUNREACH, ENOMEM, EOPNOTSUPP, ESRCH,
+};
 use crate::wait::{self, WaitQueue};
 use crate::{arch, drivers, sched};
 
@@ -58,6 +60,34 @@ pub struct Stats {
 struct Phy {
     nic: Box<dyn Nic>,
     stats: Stats,
+    /// Hop limit (TTL) of the last packet from each source, for IP_RECVTTL,
+    /// IPV6_RECVHOPLIMIT and raw IPv4 headers: smoltcp doesn't hand it to sockets.
+    // shortcut: per source, not per packet; take it from the packet if smoltcp ever offers it.
+    hops: BTreeMap<IpAddress, u8>,
+}
+
+impl Phy {
+    fn note_hops(&mut self, frame: &[u8]) {
+        let ip = match self.nic.mac() {
+            None => frame,
+            Some(_) => match frame.get(12..14) {
+                Some(&[0x08, 0x00] | &[0x86, 0xDD]) => &frame[14..],
+                _ => return,
+            },
+        };
+        let (src, hops) = match ip.first().map(|b| b >> 4) {
+            Some(4) if ip.len() >= 20 => (IpAddress::v4(ip[12], ip[13], ip[14], ip[15]), ip[8]),
+            Some(6) if ip.len() >= 40 => {
+                let a = Ipv6Address::from_octets(ip[8..24].try_into().unwrap());
+                (IpAddress::Ipv6(a), ip[7])
+            }
+            _ => return,
+        };
+        if self.hops.len() >= 256 && !self.hops.contains_key(&src) {
+            self.hops.clear();
+        }
+        self.hops.insert(src, hops);
+    }
 }
 
 pub struct Rx(Vec<u8>);
@@ -86,6 +116,7 @@ impl Device for Phy {
 
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
         let frame = self.nic.recv()?;
+        self.note_hops(&frame);
         self.stats.rx_packets += 1;
         self.stats.rx_bytes += frame.len() as u64;
         Some((Rx(frame), Tx(self)))
@@ -144,6 +175,10 @@ pub struct Iface {
     pub sockets: SocketSet<'static>,
     pub up: bool,
     dhcp: Option<SocketHandle>,
+    /// Routes last given to smoltcp, told apart from the ones SLAAC adds.
+    pushed: Vec<iface::Route>,
+    /// Addresses and IPv6 default router as last seen, to notice SLAAC's changes.
+    seen: (Vec<IpCidr>, Option<IpAddress>),
 }
 
 impl Iface {
@@ -157,6 +192,11 @@ impl Iface {
 
     pub fn mtu(&self) -> usize {
         self.phy.nic.mtu()
+    }
+
+    /// Hop limit of the last packet from `src`.
+    pub fn hop_limit(&self, src: IpAddress) -> Option<u8> {
+        self.phy.hops.get(&src).copied()
     }
 }
 
@@ -195,22 +235,44 @@ pub struct Net {
     orphans: Vec<(usize, SocketHandle, u64)>,
     /// DNS servers learned by DHCP.
     pub dns: Vec<Ipv4Addr>,
-    /// IPv4 routes through routers; each card's own network needs none.
-    // shortcut: IPv6 has only the default routes SLAAC learns (no DHCPv6, no static ones).
+    /// Routes through routers; each card's own networks need none, and SLAAC's IPv6
+    /// default routes live in smoltcp.
     pub routes: Vec<Route>,
     /// UDP and ICMP sockets of IPv6 sockets bound to the any address, which smoltcp keeps
     /// without an address family.
     pub v6_any: BTreeSet<(usize, SocketHandle)>,
+    /// Interfaces, addresses and routes as netlink last reported them.
+    pub reported: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 pub struct Route {
-    pub dst: Ipv4Cidr,
-    pub gw: Ipv4Addr,
+    pub dst: IpCidr,
+    pub gw: IpAddress,
     pub iface: usize,
 }
 
-/// Routes per interface: smoltcp's table size (the iface-max-route-count feature).
-const MAX_ROUTES: usize = 16;
+/// Routes per interface: 12 of smoltcp's 16 (iface-max-route-count), leaving SLAAC room.
+const MAX_ROUTES: usize = 12;
+
+/// The network address of `c` (its address with the host part zeroed).
+pub fn network(c: IpCidr) -> IpAddress {
+    match c {
+        IpCidr::Ipv4(c) => IpAddress::Ipv4(c.network().address()),
+        IpCidr::Ipv6(c) => {
+            let mask = u128::MAX
+                .checked_shl(128 - c.prefix_len() as u32)
+                .unwrap_or(0);
+            IpAddress::Ipv6(Ipv6Address::from_bits(c.address().to_bits() & mask))
+        }
+    }
+}
+
+pub fn loopback(a: IpAddress) -> bool {
+    match a {
+        IpAddress::Ipv4(a) => a.is_loopback(),
+        IpAddress::Ipv6(a) => a.is_loopback(),
+    }
+}
 
 pub static NET: Lock<Net> = Lock::new(Net {
     ifaces: Vec::new(),
@@ -222,6 +284,7 @@ pub static NET: Lock<Net> = Lock::new(Net {
     dns: Vec::new(),
     routes: Vec::new(),
     v6_any: BTreeSet::new(),
+    reported: BTreeMap::new(),
 });
 
 /// Woken whenever a poll may have changed some socket's state.
@@ -250,6 +313,7 @@ impl Net {
         let mut phy = Phy {
             nic,
             stats: Stats::default(),
+            hops: BTreeMap::new(),
         };
         let hw = match phy.nic.mac() {
             Some(mac) => HardwareAddress::Ethernet(EthernetAddress(mac)),
@@ -275,6 +339,8 @@ impl Net {
             sockets: SocketSet::new(Vec::new()),
             up: true,
             dhcp: None,
+            pushed: Vec::new(),
+            seen: (Vec::new(), None),
         });
         self.ifaces.len() - 1
     }
@@ -283,39 +349,95 @@ impl Net {
         self.ifaces.iter().position(|i| i.name == name)
     }
 
-    /// Gives interface `n` IPv4 address `cidr` (or none), replacing its old one. lo also
-    /// gets it, so this machine reaches itself there.
+    /// Netlink's listeners hear what changed.
+    fn changed(&mut self) {
+        super::netlink::notify(self);
+    }
+
+    /// Gives interface `n` primary IPv4 address `cidr` (or none), replacing the old
+    /// primary (DHCP, SIOCSIFADDR); other addresses stay.
     pub fn set_ipv4(&mut self, n: usize, cidr: Option<Ipv4Cidr>) {
-        let old = self.ifaces[n].iface.ipv4_addr();
-        let replace = |iface: &mut Interface, keep_prefix: bool, new: Option<Ipv4Cidr>| {
-            iface.update_ip_addrs(|a| {
-                a.retain(|c| !matches!(c, IpCidr::Ipv4(v) if Some(v.address()) == old));
-                if let Some(c) = new {
-                    let c = if keep_prefix {
-                        c
-                    } else {
-                        Ipv4Cidr::new(c.address(), 32)
-                    };
-                    let _ = a.push(IpCidr::Ipv4(c));
-                }
-            });
-        };
-        replace(&mut self.ifaces[n].iface, true, cidr);
+        let iface = &mut self.ifaces[n].iface;
+        let old = iface.ipv4_addr().map(IpAddress::Ipv4);
+        let new = cidr.map(|c| IpAddress::Ipv4(c.address()));
+        iface.update_ip_addrs(|a| {
+            let rest: Vec<IpCidr> = a
+                .iter()
+                .copied()
+                .filter(|c| Some(c.address()) != old && Some(c.address()) != new)
+                .collect();
+            a.clear();
+            // The primary IPv4 address is the first.
+            for c in cidr.map(IpCidr::Ipv4).into_iter().chain(rest) {
+                let _ = a.push(c);
+            }
+        });
+        self.changed();
+    }
+
+    /// Adds address `cidr` to interface `n`; an IPv4 one is secondary to those it has.
+    pub fn add_addr(&mut self, n: usize, cidr: IpCidr) -> Result<(), usize> {
+        if !cidr.address().is_unicast() {
+            return Err(EINVAL);
+        }
+        let iface = &mut self.ifaces[n].iface;
+        if iface
+            .ip_addrs()
+            .iter()
+            .any(|c| c.address() == cidr.address())
+        {
+            return Err(EEXIST);
+        }
+        let mut full = false;
+        iface.update_ip_addrs(|a| full = a.push(cidr).is_err());
+        if full {
+            return Err(ENOMEM);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Removes address `addr` from interface `n`.
+    pub fn del_addr(&mut self, n: usize, addr: IpAddress) -> Result<(), usize> {
+        let iface = &mut self.ifaces[n].iface;
+        let addrs = iface.ip_addrs();
+        if !addrs.iter().any(|c| c.address() == addr) {
+            return Err(EADDRNOTAVAIL);
+        }
+        // smoltcp's SLAAC sends router solicitations from it.
+        let link_local =
+            |c: &IpCidr| matches!(c, IpCidr::Ipv6(c) if c.address().is_unicast_link_local());
+        if n != LO
+            && addrs.iter().filter(|c| link_local(c)).count() == 1
+            && addrs.iter().any(|c| link_local(c) && c.address() == addr)
+        {
+            return Err(EBUSY); // shortcut: a card keeps its last link-local address
+        }
+        iface.update_ip_addrs(|a| a.retain(|c| c.address() != addr));
+        self.changed();
+        Ok(())
+    }
+
+    /// Brings interface `n` up or down.
+    pub fn set_up(&mut self, n: usize, up: bool) {
+        // shortcut: lo stays up.
         if n != LO {
-            replace(&mut self.ifaces[LO].iface, false, cidr);
+            self.ifaces[n].up = up;
+            self.changed();
         }
     }
 
     /// Replaces interface `n`'s default route (DHCP's router).
     pub fn set_gateway(&mut self, n: usize, gw: Option<Ipv4Addr>) {
-        self.remove_routes(|r| r.iface == n && r.dst.prefix_len() == 0);
+        let default = IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0));
+        self.remove_routes(|r| r.iface == n && r.dst == default);
         if let Some(gw) = gw {
-            let _ = self.add_route(Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0), gw, n);
+            let _ = self.add_route(default, IpAddress::Ipv4(gw), n);
         }
     }
 
     /// Adds a route to network `dst` through router `gw`, on interface `n`.
-    pub fn add_route(&mut self, dst: Ipv4Cidr, gw: Ipv4Addr, n: usize) -> Result<(), usize> {
+    pub fn add_route(&mut self, dst: IpCidr, gw: IpAddress, n: usize) -> Result<(), usize> {
         if self.routes.iter().any(|r| r.dst == dst && r.gw == gw) {
             return Err(EEXIST);
         }
@@ -324,6 +446,7 @@ impl Net {
         }
         self.routes.push(Route { dst, gw, iface: n });
         self.sync_routes(n);
+        self.changed();
         Ok(())
     }
 
@@ -334,7 +457,57 @@ impl Net {
         for n in 0..self.ifaces.len() {
             self.sync_routes(n);
         }
+        self.changed();
         before - self.routes.len()
+    }
+
+    /// Adds or removes the route to network `dst` through router `gw` (none: straight
+    /// out of a card) on interface `dev` (none: whichever card reaches `gw`), as `route`
+    /// and `ip route` ask.
+    pub fn change_route(
+        &mut self,
+        add: bool,
+        dst: IpCidr,
+        gw: Option<IpAddress>,
+        dev: Option<usize>,
+    ) -> Result<(), usize> {
+        let same_family = |a: IpAddress| {
+            matches!(
+                (a, dst),
+                (IpAddress::Ipv4(_), IpCidr::Ipv4(_)) | (IpAddress::Ipv6(_), IpCidr::Ipv6(_))
+            )
+        };
+        if network(dst) != dst.address() || gw.is_some_and(|g| !same_family(g)) {
+            return Err(EINVAL);
+        }
+        let cards = |net: &Net| (1..net.ifaces.len()).filter(move |&n| dev.is_none_or(|d| d == n));
+        let own = cards(self).any(|n| {
+            let mut own = self.ifaces[n].iface.ip_addrs().iter();
+            own.any(|c| c.prefix_len() == dst.prefix_len() && network(*c) == dst.address())
+        });
+        match gw {
+            None if own => return Ok(()), // a card's own network: there while it has the address
+            // shortcut: no device routes to other networks (smoltcp reaches only neighbours
+            // on its own networks).
+            None if add => return Err(EOPNOTSUPP),
+            Some(gw) if add => {
+                let n = cards(self)
+                    .find(|&n| {
+                        self.ifaces[n]
+                            .iface
+                            .ip_addrs()
+                            .iter()
+                            .any(|c| c.contains_addr(&gw))
+                    })
+                    .ok_or(ENETUNREACH)?;
+                return self.add_route(dst, gw, n);
+            }
+            _ => {}
+        }
+        let gone = self.remove_routes(|r| {
+            r.dst == dst && gw.is_none_or(|g| r.gw == g) && dev.is_none_or(|d| d == r.iface)
+        });
+        if gone == 0 { Err(ESRCH) } else { Ok(()) }
     }
 
     /// Gives smoltcp interface `n`'s routes: it picks the router for each packet.
@@ -344,15 +517,20 @@ impl Net {
             .iter()
             .filter(|r| r.iface == n)
             .map(|r| iface::Route {
-                cidr: IpCidr::Ipv4(r.dst),
-                via_router: IpAddress::Ipv4(r.gw),
+                cidr: r.dst,
+                via_router: r.gw,
                 preferred_until: None,
                 expires_at: None,
             });
         let mine: Vec<_> = mine.collect();
-        self.ifaces[n].iface.routes_mut().update(|t| {
-            // SLAAC keeps the IPv6 ones.
-            t.retain(|r| !matches!(r.cidr, IpCidr::Ipv4(_)));
+        let i = &mut self.ifaces[n];
+        let old = core::mem::replace(&mut i.pushed, mine.clone());
+        i.iface.routes_mut().update(|t| {
+            // The others are SLAAC's.
+            t.retain(|r| {
+                !old.iter()
+                    .any(|o| o.cidr == r.cidr && o.via_router == r.via_router)
+            });
             for r in mine {
                 let _ = t.push(r);
             }
@@ -407,11 +585,7 @@ impl Net {
 
     /// Interface that reaches `dst`: lo for this machine's own addresses.
     pub fn route(&self, dst: IpAddress) -> Option<usize> {
-        let loopback = match dst {
-            IpAddress::Ipv4(a) => a.is_loopback(),
-            IpAddress::Ipv6(a) => a.is_loopback(),
-        };
-        if loopback || self.ifaces.iter().any(|i| i.iface.has_ip_addr(dst)) {
+        if self.is_local(dst) {
             return Some(LO);
         }
         // The most specific match among the cards' own networks and the routes; a card's
@@ -425,13 +599,8 @@ impl Net {
         let routed = self
             .routes
             .iter()
-            .filter(|r| up(r.iface))
-            .filter_map(|r| match dst {
-                IpAddress::Ipv4(a) if r.dst.contains_addr(&a) => {
-                    Some((r.dst.prefix_len(), r.iface))
-                }
-                _ => None,
-            });
+            .filter(|r| up(r.iface) && r.dst.contains_addr(&dst))
+            .map(|r| (r.dst.prefix_len(), r.iface));
         // IPv6 default routes, which SLAAC learned.
         let v6_default = (0..self.ifaces.len())
             .filter(|&i| up(i) && matches!(dst, IpAddress::Ipv6(_)))
@@ -461,7 +630,9 @@ impl Net {
 
     /// Whether `addr` is one of this machine's.
     pub fn is_local(&self, addr: IpAddress) -> bool {
-        self.ifaces.iter().any(|i| i.iface.has_ip_addr(addr))
+        // Not has_ip_addr: lo has every address to smoltcp (any_ip).
+        let own = |i: &Iface| i.iface.ip_addrs().iter().any(|c| c.address() == addr);
+        loopback(addr) || self.ifaces.iter().any(own)
     }
 
     /// Takes port `want` of `proto`, or a free ephemeral one if `want` is 0.
@@ -592,6 +763,7 @@ impl Net {
     /// Runs every interface; returns whether sockets may have changed.
     fn poll_all(&mut self) -> bool {
         let mut changed = false;
+        let mut reported = false;
         for n in 0..self.ifaces.len() {
             // Loopback answers itself: go round until it is quiet.
             for _ in 0..64 {
@@ -617,6 +789,19 @@ impl Net {
                     break;
                 }
             }
+            let i = &mut self.ifaces[n];
+            let default = i
+                .iface
+                .routes()
+                .get_default_ipv6_route()
+                .map(|r| r.via_router);
+            if i.seen.0.as_slice() != i.iface.ip_addrs() || i.seen.1 != default {
+                i.seen = (i.iface.ip_addrs().to_vec(), default);
+                reported = true;
+            }
+        }
+        if reported {
+            self.changed(); // SLAAC changed addresses or routes
         }
         self.tend_listeners();
         self.reap_orphans();
@@ -700,6 +885,9 @@ pub fn init() {
             let _ = a.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
             let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::LOCALHOST), 128));
         });
+        // Packets to the cards' addresses come back through lo too (`route` sends only
+        // this machine's own addresses there).
+        net.ifaces[lo].iface.set_any_ip(true);
     }
     sched::spawn(|| {
         loop {

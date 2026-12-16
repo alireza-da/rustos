@@ -32,6 +32,8 @@ pub struct Received {
     pub from: Option<Vec<u8>>,
     /// Files passed along with the data (SCM_RIGHTS).
     pub fds: Vec<Arc<OpenFile>>,
+    /// Other control messages: (level, type, data).
+    pub cmsgs: Vec<(i32, i32, Vec<u8>)>,
 }
 
 /// A socket of any family. Addresses are the raw sockaddr bytes. Blocking calls block
