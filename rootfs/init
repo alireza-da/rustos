@@ -233,6 +233,7 @@ echo "init: ping, HTTP and DNS over virtio-net, e1000 and e1000e, IPv4 and IPv6;
 ip addr
 ip route
 ip -6 route
+grep -q 'eth0' /proc/net/ipv6_route
 ip link | grep -q '^3: eth1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500'
 ip addr show dev lo | grep -q 'inet 127.0.0.1/8 scope host lo'
 ip addr show dev eth0 | grep -q 'inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0'

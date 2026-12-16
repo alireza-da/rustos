@@ -507,16 +507,18 @@ impl Inet {
                             }
                         }
                     };
-                    let hops = net.ifaces[i].hop_limit(from.addr).unwrap_or(64);
+                    let wanted = st.peer.is_none_or(|p| {
+                        p.addr == from.addr && (p.port == from.port || self.proto != Proto::Udp)
+                    });
+                    // ICMP/raw was already recv()'d from smoltcp; UDP is drained below unless peeking.
+                    let consume = self.proto != Proto::Udp || !peek || !wanted;
+                    let hops = net.ifaces[i].hop_limit(from.addr, consume).unwrap_or(64);
                     let data = match (self.proto, from.addr) {
                         (Proto::Raw, IpAddress::Ipv4(src)) => {
                             with_ipv4_header(&data, src, own_v4, hops)
                         }
                         _ => data,
                     };
-                    let wanted = st.peer.is_none_or(|p| {
-                        p.addr == from.addr && (p.port == from.port || self.proto != Proto::Udp)
-                    });
                     if self.proto == Proto::Udp && (!peek || !wanted) {
                         let _ = net.ifaces[i].sockets.get_mut::<udp::Socket>(h).recv();
                     }

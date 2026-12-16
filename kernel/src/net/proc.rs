@@ -12,8 +12,16 @@ use smoltcp::wire::{IpAddress, IpCidr};
 
 use super::stack::NET;
 
-pub const FILES: [&str; 8] = [
-    "dev", "route", "pnp", "if_inet6", "tcp", "tcp6", "udp", "udp6",
+pub const FILES: [&str; 9] = [
+    "dev",
+    "route",
+    "ipv6_route",
+    "pnp",
+    "if_inet6",
+    "tcp",
+    "tcp6",
+    "udp",
+    "udp6",
 ];
 
 /// The text of /proc/net/`FILES[n]`.
@@ -73,6 +81,64 @@ pub fn read(n: usize) -> String {
                         0x1,
                         c.netmask(),
                     );
+                }
+            }
+        }
+        "ipv6_route" => {
+            // Linux /proc/net/ipv6_route: dst dst_prefix src src_prefix next_hop metric refcnt use flags ifname
+            for (n, i) in net.ifaces.iter().enumerate().filter(|(_, i)| i.up) {
+                let mut done: BTreeSet<IpCidr> = BTreeSet::new();
+                let mut row = |dst: IpCidr, gw: IpAddress, flags: u32| {
+                    let IpCidr::Ipv6(d) = dst else { return };
+                    let gw = match gw {
+                        IpAddress::Ipv6(g) => g.octets(),
+                        _ => Ipv6Addr::UNSPECIFIED.octets(),
+                    };
+                    let _ = writeln!(
+                        s,
+                        "{} {:02x} {} 00 {} {:08x} {:08x} {:08x} {:08x} {:>8}",
+                        hex6(d.address().octets()),
+                        d.prefix_len(),
+                        hex6(Ipv6Addr::UNSPECIFIED.octets()),
+                        hex6(gw),
+                        0u32,
+                        0u32,
+                        0u32,
+                        flags,
+                        i.name
+                    );
+                };
+                const UP: u32 = 0x0001;
+                const GATEWAY: u32 = 0x0002;
+                const HOST: u32 = 0x0004;
+                for c in i.iface.ip_addrs() {
+                    let IpCidr::Ipv6(c) = *c else { continue };
+                    // connected network route (skip host /128, like a Linux on-link route)
+                    if c.prefix_len() == 128 {
+                        continue;
+                    }
+                    let net_addr =
+                        IpCidr::new(super::stack::network(IpCidr::Ipv6(c)), c.prefix_len());
+                    if !done.insert(net_addr) {
+                        continue;
+                    }
+                    row(net_addr, IpAddress::Ipv6(Ipv6Addr::UNSPECIFIED), UP);
+                }
+                for r in net.routes.iter().filter(|r| r.iface == n) {
+                    let IpCidr::Ipv6(_) = r.dst else { continue };
+                    let host = if r.dst.prefix_len() == 128 { HOST } else { 0 };
+                    row(r.dst, r.gw, UP | GATEWAY | host);
+                }
+                if let Some(r) = i.iface.routes().get_default_ipv6_route() {
+                    let dst = r.cidr;
+                    let gw = r.via_router;
+                    let present = net
+                        .routes
+                        .iter()
+                        .any(|rr| rr.iface == n && rr.dst == dst && rr.gw == gw);
+                    if !present {
+                        row(dst, gw, UP | GATEWAY);
+                    }
                 }
             }
         }
@@ -191,6 +257,12 @@ fn is_v6(a: IpAddress) -> bool {
 /// An IPv4 address as the host-order hex word Linux prints.
 fn hex4(a: Ipv4Addr) -> String {
     format!("{:08X}", u32::from_le_bytes(a.octets()))
+}
+
+fn hex6(a: [u8; 16]) -> String {
+    a.chunks(4)
+        .map(|w| format!("{:08X}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+        .collect()
 }
 
 fn addr(a: IpAddress) -> String {

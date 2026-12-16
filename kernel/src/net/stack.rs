@@ -60,10 +60,11 @@ pub struct Stats {
 struct Phy {
     nic: Box<dyn Nic>,
     stats: Stats,
-    /// Hop limit (TTL) of the last packet from each source, for IP_RECVTTL,
-    /// IPV6_RECVHOPLIMIT and raw IPv4 headers: smoltcp doesn't hand it to sockets.
-    // shortcut: per source, not per packet; take it from the packet if smoltcp ever offers it.
-    hops: BTreeMap<IpAddress, u8>,
+    /// Hop limits (TTL) of recent packets from each source, for IP_RECVTTL,
+    /// IPV6_RECVHOPLIMIT and raw IPv4 headers: smoltcp doesn't hand them to sockets.
+    // FIFO per source so a datagram gets the hop limit it arrived with; capped because
+    // packets smoltcp drops (or TCP traffic) would otherwise drift the queue.
+    hops: BTreeMap<IpAddress, VecDeque<u8>>,
 }
 
 impl Phy {
@@ -86,7 +87,13 @@ impl Phy {
         if self.hops.len() >= 256 && !self.hops.contains_key(&src) {
             self.hops.clear();
         }
-        self.hops.insert(src, hops);
+        let q = self.hops.entry(src).or_default();
+        // FIFO per source: each datagram gets the hop limit it arrived with.
+        // Capped so packets smoltcp never delivers (e.g. TCP, dropped) don't drift it far.
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(hops);
     }
 }
 
@@ -194,9 +201,15 @@ impl Iface {
         self.phy.nic.mtu()
     }
 
-    /// Hop limit of the last packet from `src`.
-    pub fn hop_limit(&self, src: IpAddress) -> Option<u8> {
-        self.phy.hops.get(&src).copied()
+    /// Hop limit (TTL) of the next/last packet from `src`.
+    /// `consume` pops one queued value (per-packet FIFO); peek leaves it.
+    pub fn hop_limit(&mut self, src: IpAddress, consume: bool) -> Option<u8> {
+        let q = self.phy.hops.get_mut(&src)?;
+        if consume && q.len() > 1 {
+            q.pop_front()
+        } else {
+            q.front().copied()
+        }
     }
 }
 

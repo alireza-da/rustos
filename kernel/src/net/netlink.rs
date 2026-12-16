@@ -16,7 +16,7 @@ use smoltcp::wire::{IpAddress, IpCidr, Ipv6Address};
 use super::stack::{self, LO, NET, Net};
 use super::unix::block;
 use super::{MSG_PEEK, Received, SOL_SOCKET, Socket, ifreq};
-use crate::file::{OpenFile, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, Stream};
+use crate::file::{OpenFile, POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, Stream};
 use crate::process;
 use crate::sync::IrqMutex;
 use crate::syscall::errno::*;
@@ -539,10 +539,17 @@ fn broadcast(m: &[u8], del: bool) {
     listeners.retain(|l| l.strong_count() > 0);
     for l in listeners.iter().filter_map(Weak::upgrade) {
         let mut st = l.st.lock();
-        // shortcut: events past a full buffer are dropped, without Linux's ENOBUFS.
-        if st.groups & 1 << (group - 1) != 0 && st.queued < BUF {
+        if !st.groups.contains(&group) {
+            continue;
+        }
+        if st.queued < BUF {
             st.queued += m.len();
             st.replies.push_back(m.clone());
+            drop(st);
+            l.wq.wake_all();
+        } else {
+            // Linux reports an overrun as ENOBUFS on the next recv.
+            st.err = ENOBUFS;
             drop(st);
             l.wq.wake_all();
         }
@@ -576,10 +583,12 @@ struct State {
     /// Datagrams waiting to be received.
     replies: VecDeque<Vec<u8>>,
     queued: usize,
-    /// Groups joined, bit g-1 for group g.
-    groups: u32,
+    /// Groups joined (netlink group ids, 1-based).
+    groups: BTreeSet<u32>,
     /// Whether it is in LISTENERS.
     listed: bool,
+    /// A receive error to report (e.g. ENOBUFS when a multicast event was dropped).
+    err: usize,
 }
 
 pub struct Netlink {
@@ -599,19 +608,43 @@ impl Netlink {
                 port: 0,
                 replies: VecDeque::new(),
                 queued: 0,
-                groups: 0,
+                groups: BTreeSet::new(),
                 listed: false,
+                err: 0,
             }),
             wq: WaitQueue::new(),
         })
     }
 
-    /// Changes the groups joined.
-    fn set_groups(&self, f: impl FnOnce(u32) -> u32) {
+    /// Joins/leaves group ids from a 32-bit sockaddr_nl bitmask (bit g-1 = group g).
+    fn set_groups_mask(&self, mask: u32) {
         let first = {
             let mut st = self.st.lock();
-            st.groups = f(st.groups);
-            let first = st.groups != 0 && !st.listed;
+            st.groups.clear();
+            for g in 1..=32u32 {
+                if mask & (1 << (g - 1)) != 0 {
+                    st.groups.insert(g);
+                }
+            }
+            let first = !st.groups.is_empty() && !st.listed;
+            st.listed |= first;
+            first
+        };
+        if first {
+            LISTENERS.lock().push(self.me.clone());
+        }
+    }
+
+    /// Joins or leaves one multicast group.
+    fn change_group(&self, group: u32, join: bool) {
+        let first = {
+            let mut st = self.st.lock();
+            if join {
+                st.groups.insert(group);
+            } else {
+                st.groups.remove(&group);
+            }
+            let first = !st.groups.is_empty() && !st.listed;
             st.listed |= first;
             first
         };
@@ -681,7 +714,7 @@ impl Socket for Netlink {
     fn bind(&self, addr: &[u8]) -> Result<(), usize> {
         let port = parse(addr)?;
         Self::bind_port(&mut self.st.lock(), port)?;
-        self.set_groups(|_| u32_at(addr, 8));
+        self.set_groups_mask(u32_at(addr, 8));
         Ok(())
     }
 
@@ -760,6 +793,13 @@ impl Socket for Netlink {
         let peek = flags & MSG_PEEK != 0;
         block(&self.wq, nonblock, || {
             let mut st = self.st.lock();
+            if st.err != 0 {
+                let err = st.err;
+                if !peek {
+                    st.err = 0;
+                }
+                return Some(Err(err));
+            }
             let d = st.replies.front()?;
             let len = d.len().min(buf.len());
             buf[..len].copy_from_slice(&d[..len]);
@@ -784,7 +824,13 @@ impl Socket for Netlink {
 
     fn name(&self) -> Vec<u8> {
         let st = self.st.lock();
-        sockaddr_nl(st.port, st.groups)
+        let mut mask = 0u32;
+        for &g in &st.groups {
+            if (1..=32).contains(&g) {
+                mask |= 1 << (g - 1);
+            }
+        }
+        sockaddr_nl(st.port, mask)
     }
 
     fn peer_name(&self) -> Result<Vec<u8>, usize> {
@@ -801,7 +847,13 @@ impl Socket for Netlink {
         let int = |v: usize| Ok((v as i32).to_le_bytes().to_vec());
         match (level, opt) {
             (SOL_SOCKET, SO_TYPE) => int(self.ty),
-            (SOL_SOCKET, SO_ERROR | SO_PROTOCOL) => int(0),
+            (SOL_SOCKET, SO_ERROR) => {
+                let mut st = self.st.lock();
+                let err = st.err;
+                st.err = 0;
+                int(err)
+            }
+            (SOL_SOCKET, SO_PROTOCOL) => int(0),
             (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => int(BUF),
             (SOL_SOCKET, SO_DOMAIN) => int(AF_NETLINK as usize),
             _ => Err(ENOPROTOOPT),
@@ -809,16 +861,14 @@ impl Socket for Netlink {
     }
 
     // shortcut: buffer sizes and the other netlink options (extended acks, strict
-    // checking) are accepted and ignored, as are groups past 32.
+    // checking) are accepted and ignored.
     fn setsockopt(&self, level: usize, opt: usize, val: &[u8]) -> Result<(), usize> {
         match (level, opt) {
             (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
                 let g = val.get(..4).ok_or(EINVAL)?;
                 let g = u32::from_le_bytes(g.try_into().unwrap());
-                if (1..=32).contains(&g) {
-                    let bit = 1 << (g - 1);
-                    let join = opt == NETLINK_ADD_MEMBERSHIP;
-                    self.set_groups(|old| if join { old | bit } else { old & !bit });
+                if g >= 1 {
+                    self.change_group(g, opt == NETLINK_ADD_MEMBERSHIP);
                 }
                 Ok(())
             }
@@ -838,11 +888,15 @@ impl Stream for Netlink {
     }
 
     fn poll(&self) -> u32 {
-        let readable = match self.st.lock().replies.is_empty() {
-            true => 0,
-            false => POLLIN | POLLRDNORM,
-        };
-        readable | POLLOUT | POLLWRNORM
+        let st = self.st.lock();
+        let mut flags = POLLOUT | POLLWRNORM;
+        if !st.replies.is_empty() {
+            flags |= POLLIN | POLLRDNORM;
+        }
+        if st.err != 0 {
+            flags |= POLLERR;
+        }
+        flags
     }
 
     fn queue(&self) -> &WaitQueue {
