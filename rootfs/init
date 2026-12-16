@@ -200,7 +200,7 @@ echo "init: network interfaces, routes and /proc/net work"
 # Traffic: ping, and over each card (virtio-net, e1000, e1000e) its router, a file fetched
 # over HTTP and a name looked up over DNS, both served by `cargo xtask test` on the host.
 ping -c 1 -W 5 127.0.0.1
-ping6 -c 1 -W 5 ::1
+ping6 -c 1 -W 5 ::1 | grep -q 'ttl=64'
 for n in 2 3 4; do
     ping -c 1 -W 5 10.0.$n.2
     wget -q -O /tmp/fetched http://10.0.$n.2:18080/busybox
@@ -240,11 +240,24 @@ ip addr show dev eth0 | grep -q 'inet6 fd00:2::5054:ff:fe12:3456/64 scope global
 ip route | grep -q '^default via 10.0.2.2 dev eth0'
 ip route | grep -q '^10.0.3.0/24 dev eth1 .*src 10.0.3.15'
 ip -6 route | grep -q '^default via fe80::.* dev eth0'
+# Changes are also reported to netlink listeners.
+hello netlink-events > /tmp/events &
+events=$!
+for i in $(seq 1 50); do
+    grep -q listening /tmp/events && break
+    sleep 0.05
+done
+# A second address on a card, reachable from this machine.
 ip addr add 10.0.4.30/24 dev eth2
+ip addr show dev eth2 | grep -q 'inet 10.0.4.15/8 '
 ip addr show dev eth2 | grep -q 'inet 10.0.4.30/24 '
+ping -c 1 -W 5 10.0.4.30 | grep -q 'ttl=64'
 ip addr del 10.0.4.30/24 dev eth2
-! ip addr show dev eth2 | grep -q 'inet '
-ip addr add 10.0.4.15/24 dev eth2
+! ip addr show dev eth2 | grep -q '10.0.4.30'
+ip addr show dev eth2 | grep -q 'inet 10.0.4.15/8 '
+ip addr add 10.9.9.9/32 dev lo
+ping -c 1 -W 5 10.9.9.9 > /dev/null
+ip addr del 10.9.9.9/32 dev lo
 ip addr add fd00:4::99/64 dev eth2
 ip addr show dev eth2 | grep -q 'inet6 fd00:4::99/64'
 ip addr del fd00:4::99/64 dev eth2
@@ -253,11 +266,28 @@ ip route add 192.168.78.0/24 via 10.0.4.2
 ip route | grep -q '^192.168.78.0/24 via 10.0.4.2 dev eth2'
 ip route del 192.168.78.0/24
 ! ip route | grep -q '^192.168.78.0'
+# An IPv6 route by hand: fd00:99::/64 goes out of eth2, not eth0 (the first default).
+ip -6 route add fd00:99::/64 via fe80::2 dev eth2
+ip -6 route | grep -q '^fd00:99::/64 via fe80::2 dev eth2'
+eth0=$(tx_packets eth0)
+eth2=$(tx_packets eth2)
+ping6 -c 1 -W 1 fd00:99::1 > /dev/null 2>&1 || true
+test "$(tx_packets eth2)" -gt "$eth2"
+test "$(tx_packets eth0)" = "$eth0"
+ip -6 route del fd00:99::/64 via fe80::2 dev eth2
+! ip -6 route | grep -q '^fd00:99::'
 ip link set eth2 down
 ! ip link show eth2 | grep -q 'UP'
 ip link set eth2 up
 ip link show eth2 | grep -q ',UP'
-echo "init: ip lists and changes links, addresses and routes over netlink"
+kill $events
+wait $events || true
+for e in 'NEWLINK family 0' 'NEWADDR family 2' 'DELADDR family 2' 'NEWADDR family 10' \
+    'DELADDR family 10' 'NEWROUTE family 2' 'DELROUTE family 2' 'NEWROUTE family 10' \
+    'DELROUTE family 10'; do
+    grep -q "$e" /tmp/events
+done
+echo "init: ip lists and changes links, addresses and routes over netlink, with events"
 # nc: TCP over lo, and HTTP to the host over IPv4 and IPv6.
 nc -l -p 5556 > /tmp/nc &
 pid=$!
@@ -270,8 +300,17 @@ for host in 10.0.3.2 fd00:3::2; do
     head -1 /tmp/nc | grep -q '200 OK'
     test "$(wc -c < /tmp/nc)" -gt "$(wc -c < /bin/busybox)"
 done
+# This machine's own card addresses, over lo.
+nc -l -p 5557 > /tmp/nc &
+pid=$!
+sleep 0.2
+echo own-v6 | nc fd00:2::5054:ff:fe12:3456 5557
+wait $pid
+test "$(cat /tmp/nc)" = own-v6
+ping6 -c 1 -W 5 fd00:2::5054:ff:fe12:3456 | grep -q 'ttl=64'
+ping -c 1 -W 5 10.0.2.15 | grep -q 'ttl=64'
 rm /tmp/nc
-echo "init: nc over lo, IPv4 and IPv6"
+echo "init: nc over lo, IPv4 and IPv6, and to this machine's own addresses"
 # SMP: every CPU is visible, and busy processes spread over more than one.
 test "$(nproc)" = 4
 test "$(grep -c ^processor /proc/cpuinfo)" = 4

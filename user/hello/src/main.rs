@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "netlink-events") {
+        return netlink_events();
+    }
     // 800 KB: forces the allocator to grow the heap through brk/mmap.
     let v: Vec<u64> = (0..100_000).collect();
     assert_eq!(v.iter().sum::<u64>(), 4_999_950_000);
@@ -534,6 +537,44 @@ fn interfaces() {
     let want = ["127.0.0.1", "::1"].map(|a| a.parse().unwrap());
     assert!(want.iter().all(|a| found.contains(a)), "lo has {found:?}");
     println!("hello: getifaddrs lists lo with 127.0.0.1 and ::1");
+}
+
+/// `hello netlink-events`: prints the kind and family of each network change the kernel
+/// reports over netlink, for the init script to check what it changed.
+fn netlink_events() {
+    use std::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+        fn bind(fd: c_int, addr: *const u8, len: u32) -> c_int;
+        fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+    }
+    let fd = unsafe { socket(16, 3, 0) }; // AF_NETLINK, SOCK_RAW, NETLINK_ROUTE
+    assert!(fd >= 0, "netlink socket");
+    // struct sockaddr_nl joining the link, IPv4 and IPv6 address and route groups.
+    let mut addr = [0u8; 12];
+    addr[..2].copy_from_slice(&16u16.to_ne_bytes());
+    addr[8..].copy_from_slice(&(0x1u32 | 0x10 | 0x40 | 0x100 | 0x400).to_ne_bytes());
+    assert_eq!(unsafe { bind(fd, addr.as_ptr(), 12) }, 0, "netlink bind");
+    println!("hello: listening");
+    let mut buf = vec![0u8; 16384];
+    loop {
+        let n = unsafe { recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert!(n > 0, "netlink recv");
+        let mut m = &buf[..n as usize];
+        while m.len() > 16 {
+            let len = u32::from_ne_bytes(m[..4].try_into().unwrap()) as usize;
+            let kind = match u16::from_ne_bytes([m[4], m[5]]) {
+                16 => "NEWLINK",
+                20 => "NEWADDR",
+                21 => "DELADDR",
+                24 => "NEWROUTE",
+                25 => "DELROUTE",
+                _ => "OTHER",
+            };
+            println!("{kind} family {}", m[16]);
+            m = &m[len.next_multiple_of(4).clamp(16, m.len())..];
+        }
+    }
 }
 
 fn cpu() -> usize {

@@ -60,8 +60,11 @@ pub fn read(n: usize) -> String {
                     .iter()
                     .filter(|r| net.ifaces[r.iface].name == i.name)
                 {
-                    let host = if r.dst.prefix_len() == 32 { HOST } else { 0 };
-                    route(r.dst.address(), r.gw, UP | GATEWAY | host, r.dst.netmask());
+                    let (IpCidr::Ipv4(dst), IpAddress::Ipv4(gw)) = (r.dst, r.gw) else {
+                        continue; // the file is IPv4 only, as in Linux
+                    };
+                    let host = if dst.prefix_len() == 32 { HOST } else { 0 };
+                    route(dst.address(), gw, UP | GATEWAY | host, dst.netmask());
                 }
                 for c in v4 {
                     route(

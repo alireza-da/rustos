@@ -356,6 +356,18 @@ pub fn recvmsg(fd: usize, msg: usize, flags: usize) -> Result {
             control.resize(len.next_multiple_of(8).min(m.control_len), 0);
         }
     }
+    for (level, ty, data) in got.cmsgs {
+        let len = 16 + data.len();
+        if control.len() + len > m.control_len {
+            out_flags |= MSG_CTRUNC;
+            continue;
+        }
+        control.extend_from_slice(&(len as u64).to_le_bytes());
+        control.extend_from_slice(&level.to_le_bytes());
+        control.extend_from_slice(&ty.to_le_bytes());
+        control.extend_from_slice(&data);
+        control.resize(control.len().next_multiple_of(8).min(m.control_len), 0);
+    }
     copy_out(m.control, &control)?;
     let name = got.from.as_deref().unwrap_or(&[]);
     if m.name != 0 {

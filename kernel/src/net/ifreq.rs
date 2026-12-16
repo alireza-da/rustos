@@ -3,10 +3,10 @@
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
-use smoltcp::wire::{IpCidr, Ipv4Cidr};
+use smoltcp::wire::{IpAddress, IpCidr, Ipv4Cidr};
 
 use super::stack::{LO, NET, Net};
-use crate::syscall::errno::{EADDRNOTAVAIL, EINVAL, ENETUNREACH, ENODEV, EOPNOTSUPP, ESRCH};
+use crate::syscall::errno::{EADDRNOTAVAIL, EINVAL, ENODEV, EOPNOTSUPP};
 
 pub const SIOCADDRT: usize = 0x890B;
 pub const SIOCDELRT: usize = 0x890C;
@@ -36,7 +36,7 @@ const IFF_BROADCAST: u16 = 0x2;
 const IFF_LOOPBACK: u16 = 0x8;
 const IFF_RUNNING: u16 = 0x40;
 const IFF_MULTICAST: u16 = 0x1000;
-pub const RTF_GATEWAY: u16 = 0x2;
+const RTF_GATEWAY: u16 = 0x2;
 const RTF_HOST: u16 = 0x4;
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
@@ -140,14 +140,14 @@ pub fn ifreq(cmd: usize, req: &mut [u8; IFREQ]) -> Result<bool, usize> {
         }
         SIOCSIFFLAGS => {
             let up = u16::from_le_bytes([data[0], data[1]]) & IFF_UP != 0;
-            // shortcut: lo stays up.
-            if n != LO {
-                net.ifaces[n].up = up;
-            }
+            net.set_up(n, up);
             None
         }
         SIOCSIFADDR => {
             let a = ipv4_of(data);
+            if !a.is_unspecified() && !IpAddress::Ipv4(a).is_unicast() {
+                return Err(EINVAL);
+            }
             // Like Linux: a new address gets its class's netmask.
             let prefix = match a.octets()[0] {
                 0..128 => 8,
@@ -207,37 +207,15 @@ pub fn route(
 ) -> Result<(), usize> {
     let mut net = NET.lock();
     let dev = dev.map(|d| net.find(d).ok_or(ENODEV)).transpose()?;
-    let on_link = |net: &Net, a: Ipv4Addr| {
-        (1..net.ifaces.len()).find(|&n| {
-            dev.is_none_or(|d| d == n) && v4(net, n).is_some_and(|c| c.contains_addr(&a))
-        })
-    };
     let mask = u32::from(if flags & RTF_HOST != 0 {
         Ipv4Addr::BROADCAST
     } else {
         mask
     });
-    if mask.leading_ones() != mask.count_ones() || u32::from(dst) & !mask != 0 {
+    if mask.leading_ones() != mask.count_ones() {
         return Err(EINVAL);
     }
-    let cidr = Ipv4Cidr::new(dst, mask.count_ones() as u8);
-    let own = on_link(&net, dst).is_some_and(|n| v4(&net, n).is_some_and(|c| c.network() == cidr));
-    if flags & RTF_GATEWAY == 0 || gw.is_unspecified() && !add {
-        if own {
-            return Ok(()); // a card's own network: there while it has the address
-        }
-        if add {
-            // shortcut: no device routes to other networks (smoltcp only reaches
-            // neighbours on its own networks).
-            return Err(EOPNOTSUPP);
-        }
-    }
-    if add {
-        let n = on_link(&net, gw).ok_or(ENETUNREACH)?;
-        return net.add_route(cidr, gw, n);
-    }
-    let gone = net.remove_routes(|r| {
-        r.dst == cidr && (gw.is_unspecified() || r.gw == gw) && dev.is_none_or(|d| d == r.iface)
-    });
-    if gone == 0 { Err(ESRCH) } else { Ok(()) }
+    let dst = IpCidr::Ipv4(Ipv4Cidr::new(dst, mask.count_ones() as u8));
+    let gw = (flags & RTF_GATEWAY != 0 && !gw.is_unspecified()).then_some(IpAddress::Ipv4(gw));
+    net.change_route(add, dst, gw, dev)
 }

@@ -33,11 +33,11 @@ pub const IPPROTO_ICMPV6: usize = 58;
 const SOL_RAW: usize = 255;
 
 /// An ICMP message as an IPv4 raw socket receives it: inside its IP header.
-fn with_ipv4_header(icmp: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+fn with_ipv4_header(icmp: &[u8], src: Ipv4Addr, dst: Ipv4Addr, ttl: u8) -> Vec<u8> {
     let mut p = vec![0u8; 20];
     p[0] = 0x45; // version 4, 20-byte header
     p[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
-    p[8] = 64; // TTL
+    p[8] = ttl;
     p[9] = 1; // ICMP
     p[12..16].copy_from_slice(&src.octets());
     p[16..20].copy_from_slice(&dst.octets());
@@ -52,6 +52,12 @@ fn with_ipv4_header(icmp: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
     p
 }
 const IPPROTO_IP: usize = 0;
+const IP_TTL: i32 = 2;
+const IP_RECVTTL: usize = 12;
+/// RFC 2292's option, which also names its control message (busybox ping6 uses it).
+const IPV6_2292HOPLIMIT: usize = 8;
+const IPV6_RECVHOPLIMIT: usize = 51;
+const IPV6_HOPLIMIT: i32 = 52;
 /// Largest UDP payload over IPv4.
 const UDP_MAX: usize = 65507;
 const UDP_BUF: usize = 256 * 1024;
@@ -297,7 +303,10 @@ impl Inet {
                 None => {
                     let remote = IpEndpoint::new(or_loopback(remote.addr), remote.port);
                     let i = net.route(remote.addr).ok_or(ENETUNREACH)?;
-                    let local = self.local(&mut st, &mut net)?;
+                    let mut local = self.local(&mut st, &mut net)?;
+                    if i == stack::LO && local.addr.is_none() && !stack::loopback(remote.addr) {
+                        local.addr = Some(remote.addr); // to a card's address, from it, as in Linux
+                    }
                     let mut s = stack::new_tcp();
                     let iface = &mut net.ifaces[i];
                     s.connect(iface.iface.context(), remote, local)
@@ -440,7 +449,12 @@ impl Inet {
             let sent = match self.proto {
                 Proto::Udp => {
                     let s = sockets.get_mut::<udp::Socket>(h);
-                    match s.send_slice(&packet, dst) {
+                    let mut meta = udp::UdpMetadata::from(dst);
+                    let unbound = st.local.is_some_and(|l| l.addr.is_none());
+                    if i == stack::LO && unbound && !stack::loopback(dst.addr) {
+                        meta.local_address = Some(dst.addr); // to a card's address, from it
+                    }
+                    match s.send_slice(&packet, meta) {
                         Err(udp::SendError::BufferFull) => return None,
                         r => r.map_err(|_| ENETUNREACH),
                     }
@@ -471,10 +485,12 @@ impl Inet {
                 Err(e) => return Some(Err(e)),
             };
             for (i, h) in socks {
-                let iface = &mut net.ifaces[i];
-                let own_v4 = iface.iface.ipv4_addr().unwrap_or(Ipv4Addr::LOCALHOST);
-                let sockets = &mut iface.sockets;
+                let own_v4 = net.ifaces[i]
+                    .iface
+                    .ipv4_addr()
+                    .unwrap_or(Ipv4Addr::LOCALHOST);
                 loop {
+                    let sockets = &mut net.ifaces[i].sockets;
                     let (data, from) = match self.proto {
                         Proto::Udp => {
                             let s = sockets.get_mut::<udp::Socket>(h);
@@ -491,15 +507,18 @@ impl Inet {
                             }
                         }
                     };
+                    let hops = net.ifaces[i].hop_limit(from.addr).unwrap_or(64);
                     let data = match (self.proto, from.addr) {
-                        (Proto::Raw, IpAddress::Ipv4(src)) => with_ipv4_header(&data, src, own_v4),
+                        (Proto::Raw, IpAddress::Ipv4(src)) => {
+                            with_ipv4_header(&data, src, own_v4, hops)
+                        }
                         _ => data,
                     };
                     let wanted = st.peer.is_none_or(|p| {
                         p.addr == from.addr && (p.port == from.port || self.proto != Proto::Udp)
                     });
                     if self.proto == Proto::Udp && (!peek || !wanted) {
-                        let _ = sockets.get_mut::<udp::Socket>(h).recv();
+                        let _ = net.ifaces[i].sockets.get_mut::<udp::Socket>(h).recv();
                     }
                     if !wanted {
                         continue; // not from the connected peer: dropped, as in Linux
@@ -507,12 +526,36 @@ impl Inet {
                     // shortcut: a peeked ICMP reply is consumed; nobody peeks at pings.
                     let n = data.len().min(buf.len());
                     buf[..n].copy_from_slice(&data[..n]);
+                    // The hop limit (TTL), if asked for.
+                    let on = |level, opt| {
+                        st.opts
+                            .get(&(level, opt))
+                            .is_some_and(|v| Self::sockopt_int(v) != 0)
+                    };
+                    let mut cmsgs = Vec::new();
+                    let hops = (hops as i32).to_le_bytes().to_vec();
+                    match from.addr {
+                        IpAddress::Ipv4(_) if on(IPPROTO_IP, IP_RECVTTL) => {
+                            cmsgs.push((IPPROTO_IP as i32, IP_TTL, hops));
+                        }
+                        IpAddress::Ipv6(_) => {
+                            let level = IPPROTO_IPV6 as i32;
+                            if on(IPPROTO_IPV6, IPV6_RECVHOPLIMIT) {
+                                cmsgs.push((level, IPV6_HOPLIMIT, hops.clone()));
+                            }
+                            if on(IPPROTO_IPV6, IPV6_2292HOPLIMIT) {
+                                cmsgs.push((level, IPV6_2292HOPLIMIT as i32, hops));
+                            }
+                        }
+                        _ => {}
+                    }
                     let from = format_addr(self.v6, from);
                     return Some(Ok(Received {
                         len: n,
                         full: data.len(),
                         from: Some(from),
                         fds: Vec::new(),
+                        cmsgs,
                     }));
                 }
             }
