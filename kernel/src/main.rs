@@ -186,10 +186,17 @@ fn ap_main() -> ! {
 }
 
 /// What each CPU's boot thread does from then on: run whatever is ready, else sleep until
-/// the next interrupt.
+/// the next interrupt. Without a timer interrupt (no GIC wired yet for aarch64), poll the
+/// ARM generic timer so `sched::tick` gets called and threads can be preempted.
 fn idle() -> ! {
+    let mut last_tick = arch::now_us();
     loop {
         sched::yield_now();
+        let now = arch::now_us();
+        if now.saturating_sub(last_tick) >= 10_000 {
+            sched::tick();
+            last_tick = now;
+        }
         arch::wait_for_interrupt();
     }
 }

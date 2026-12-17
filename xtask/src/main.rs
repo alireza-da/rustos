@@ -63,24 +63,58 @@ fn main() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    fn target(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64-unknown-none",
+            Arch::Aarch64 => "aarch64-unknown-none",
+        }
+    }
+    fn iso_name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "os-x86_64.iso",
+            Arch::Aarch64 => "os-aarch64.iso",
+        }
+    }
+    fn boot_efi(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "BOOTX64.EFI",
+            Arch::Aarch64 => "BOOTAA64.EFI",
+        }
+    }
+}
+
 fn try_main() -> Result {
     let args: Vec<String> = env::args().skip(1).collect();
     let release = args.iter().any(|a| a == "--release");
     let uefi = args.iter().any(|a| a == "--uefi");
+    let arch = if args.iter().any(|a| a == "--aarch64") {
+        Arch::Aarch64
+    } else {
+        Arch::X86_64
+    };
     match args.first().map(String::as_str) {
-        Some("build") => build(release).map(drop),
+        Some("build") => build(release, arch).map(drop),
         Some("run") => {
-            let iso = build(release)?;
-            fresh_disks(&iso)?;
-            host_servers()?;
-            sh(&mut qemu(&iso, uefi))
+            let iso = build(release, arch)?;
+            if matches!(arch, Arch::X86_64) {
+                fresh_disks(&iso)?;
+                host_servers()?;
+            }
+            sh(&mut qemu(&iso, uefi, arch))
         }
         Some("test") => {
-            let iso = build(release)?;
+            let iso = build(release, arch)?;
             host_servers()?;
             boot_test(&iso)
         }
-        _ => Err("usage: cargo xtask <build|run|test> [--release] [--uefi]".into()),
+        _ => Err("usage: cargo xtask <build|run|test> [--release] [--uefi] [--aarch64]".into()),
     }
 }
 
@@ -94,8 +128,8 @@ fn sh(cmd: &mut Command) -> Result {
     Ok(())
 }
 
-/// Builds the kernel and /init and packs them into a hybrid BIOS + UEFI bootable ISO.
-fn build(release: bool) -> Result<PathBuf> {
+/// Builds the kernel and /init and packs them into a bootable ISO.
+fn build(release: bool, arch: Arch) -> Result<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let target = root.join("target");
 
@@ -103,26 +137,28 @@ fn build(release: bool) -> Result<PathBuf> {
     let mut cargo = Command::new(&cargo_bin);
     cargo
         .current_dir(root)
-        .args(["build", "-p", "kernel", "--target", TARGET]);
+        .args(["build", "-p", "kernel", "--target", arch.target()]);
     if release {
         cargo.arg("--release");
     }
     sh(&mut cargo)?;
     let kernel = target
-        .join(TARGET)
+        .join(arch.target())
         .join(if release { "release" } else { "debug" })
         .join("kernel");
-    sh(Command::new(&cargo_bin).current_dir(root).args([
-        "build",
-        "-q",
-        "-p",
-        "hello",
-        "--release",
-        "--target",
-        USER_TARGET,
-        "--target",
-        GLIBC_TARGET,
-    ]))?;
+    if matches!(arch, Arch::X86_64) {
+        sh(Command::new(&cargo_bin).current_dir(root).args([
+            "build",
+            "-q",
+            "-p",
+            "hello",
+            "--release",
+            "--target",
+            USER_TARGET,
+            "--target",
+            GLIBC_TARGET,
+        ]))?;
+    }
 
     // Directory name carries the tag, so bumping LIMINE_TAG refetches.
     let limine = target.join(format!("limine-{LIMINE_TAG}"));
@@ -150,45 +186,68 @@ fn build(release: bool) -> Result<PathBuf> {
     fs::create_dir_all(&boot)?;
     fs::create_dir_all(&efi)?;
     fs::copy(&kernel, iso_root.join("boot/kernel"))?;
-    let hello = target.join(USER_TARGET).join("release/hello");
-    let glibc_hello = target.join(GLIBC_TARGET).join("release/hello");
     fs::copy(root.join("xtask/limine.conf"), boot.join("limine.conf"))?;
     for f in [
         "limine-bios.sys",
         "limine-bios-cd.bin",
         "limine-uefi-cd.bin",
     ] {
-        fs::copy(limine.join(f), boot.join(f))?;
+        let src = limine.join(f);
+        if src.exists() {
+            fs::copy(src, boot.join(f))?;
+        }
     }
-    fs::copy(limine.join("BOOTX64.EFI"), efi.join("BOOTX64.EFI"))?;
+    fs::copy(limine.join(arch.boot_efi()), efi.join(arch.boot_efi()))?;
 
-    let iso = target.join("os-x86_64.iso");
-    sh(Command::new("xorriso")
-        .args(["-as", "mkisofs", "-quiet", "-R", "-r", "-J"])
-        .args([
-            "-b",
-            "boot/limine/limine-bios-cd.bin",
-            "-no-emul-boot",
-            "-boot-load-size",
-            "4",
-            "-boot-info-table",
-        ])
-        .args(["-hfsplus", "-apm-block-size", "2048"])
-        .args([
-            "--efi-boot",
-            "boot/limine/limine-uefi-cd.bin",
-            "-efi-boot-part",
-            "--efi-boot-image",
-        ])
-        .arg("--protective-msdos-label")
-        .arg(&iso_root)
-        .arg("-o")
-        .arg(&iso))?;
-    sh(Command::new(limine.join("limine"))
-        .arg("bios-install")
-        .arg("--quiet")
-        .arg(&iso))?;
-    root_tree(&target.join("rootdir"), root, &hello, &glibc_hello)?;
+    let iso = target.join(arch.iso_name());
+    match arch {
+        Arch::X86_64 => {
+            sh(Command::new("xorriso")
+                .args(["-as", "mkisofs", "-quiet", "-R", "-r", "-J"])
+                .args([
+                    "-b",
+                    "boot/limine/limine-bios-cd.bin",
+                    "-no-emul-boot",
+                    "-boot-load-size",
+                    "4",
+                    "-boot-info-table",
+                ])
+                .args(["-hfsplus", "-apm-block-size", "2048"])
+                .args([
+                    "--efi-boot",
+                    "boot/limine/limine-uefi-cd.bin",
+                    "-efi-boot-part",
+                    "--efi-boot-image",
+                ])
+                .arg("--protective-msdos-label")
+                .arg(&iso_root)
+                .arg("-o")
+                .arg(&iso))?;
+            sh(Command::new(limine.join("limine"))
+                .arg("bios-install")
+                .arg("--quiet")
+                .arg(&iso))?;
+            let hello = target.join(USER_TARGET).join("release/hello");
+            let glibc_hello = target.join(GLIBC_TARGET).join("release/hello");
+            root_tree(&target.join("rootdir"), root, &hello, &glibc_hello)?;
+        }
+        Arch::Aarch64 => {
+            // UEFI-only ISO for QEMU virt.
+            sh(Command::new("xorriso")
+                .args(["-as", "mkisofs", "-quiet", "-R", "-r", "-J"])
+                .args(["-hfsplus", "-apm-block-size", "2048"])
+                .args([
+                    "--efi-boot",
+                    "boot/limine/limine-uefi-cd.bin",
+                    "-efi-boot-part",
+                    "--efi-boot-image",
+                ])
+                .arg("--protective-msdos-label")
+                .arg(&iso_root)
+                .arg("-o")
+                .arg(&iso))?;
+        }
+    }
     Ok(iso)
 }
 
@@ -405,69 +464,104 @@ fn check_disks(target: &Path) -> Result {
     Ok(())
 }
 
-fn qemu(iso: &Path, uefi: bool) -> Command {
-    let mut q = Command::new("qemu-system-x86_64");
-    q.args([
-        "-M",
-        "q35",
-        "-m",
-        "256M",
-        "-smp",
-        "4",
-        // signal=off: ^C goes to the guest, not to QEMU.
-        "-chardev",
-        "stdio,id=console,signal=off",
-        "-serial",
-        "chardev:console",
-        "-display",
-        "none",
-        "-no-reboot",
-    ]);
-    // KVM when /dev/kvm is usable, otherwise QEMU falls back to TCG emulation.
-    q.args(["-accel", "kvm", "-accel", "tcg"]);
-    q.arg("-cdrom").arg(iso).args(["-boot", "order=d"]);
-    for (i, name) in ["disk.img", "data.img"].iter().enumerate() {
-        let disk = iso.with_file_name(name);
-        q.arg("-drive").arg(format!(
-            "file={},if=none,format=raw,id=vd{i}",
-            disk.display()
-        ));
-        q.args(["-device", &format!("virtio-blk-pci,drive=vd{i}")]);
+fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
+    match arch {
+        Arch::X86_64 => {
+            let mut q = Command::new("qemu-system-x86_64");
+            q.args([
+                "-M",
+                "q35",
+                "-m",
+                "256M",
+                "-smp",
+                "4",
+                "-chardev",
+                "stdio,id=console,signal=off",
+                "-serial",
+                "chardev:console",
+                "-display",
+                "none",
+                "-no-reboot",
+            ]);
+            q.args(["-accel", "kvm", "-accel", "tcg"]);
+            q.arg("-cdrom").arg(iso).args(["-boot", "order=d"]);
+            for (i, name) in ["disk.img", "data.img"].iter().enumerate() {
+                let disk = iso.with_file_name(name);
+                q.arg("-drive").arg(format!(
+                    "file={},if=none,format=raw,id=vd{i}",
+                    disk.display()
+                ));
+                q.args(["-device", &format!("virtio-blk-pci,drive=vd{i}")]);
+            }
+            let disk = |name: &str, id: &str| {
+                let file = iso.with_file_name(name);
+                format!("file={},if=none,format=raw,id={id}", file.display())
+            };
+            q.args([
+                "-device",
+                "ahci,id=ahci0",
+                "-drive",
+                &disk("fat.img", "fatdisk"),
+            ]);
+            q.args(["-device", "ide-hd,drive=fatdisk,bus=ahci0.0"]);
+            q.args([
+                "-drive",
+                &disk("ext4.img", "nvmedisk"),
+                "-device",
+                "nvme,serial=rustos,drive=nvmedisk",
+            ]);
+            for (i, card) in ["virtio-net-pci", "e1000", "e1000e"].iter().enumerate() {
+                let n = i + 2;
+                let net = format!("user,id=n{i},net=10.0.{n}.0/24,ipv6-net=fd00:{n}::/64");
+                q.args(["-netdev", &net]);
+                q.args(["-device", &format!("{card},netdev=n{i},romfile=")]);
+            }
+            let host = "hostfwd=tcp:127.0.0.1:10080-:8080";
+            q.args(["-netdev", &format!("user,id=n3,{host}")]);
+            q.args(["-device", "virtio-net-pci,netdev=n3,romfile="]);
+            let fwd =
+                |host: u16, guest: u16| format!("hostfwd=tcp:10.0.2.2:{host}-10.0.2.15:{guest}");
+            q.args([
+                "-netdev",
+                &format!(
+                    "user,id=back,{},{},hostfwd=udp:10.0.2.2:15353-10.0.2.15:15353",
+                    fwd(18080, 8080),
+                    fwd(18081, 8081)
+                ),
+            ]);
+            q.args(["-device", "virtio-net-pci,netdev=back,romfile="]);
+            if uefi {
+                q.args(["-bios", OVMF]);
+            }
+            q
+        }
+        Arch::Aarch64 => {
+            let mut q = Command::new("qemu-system-aarch64");
+            q.args([
+                "-M",
+                "virt",
+                "-cpu",
+                "cortex-a57",
+                "-m",
+                "512M",
+                "-nographic",
+                "-serial",
+                "mon:stdio",
+                "-no-reboot",
+            ]);
+            q.args(["-accel", "tcg"]);
+            let fw = if Path::new("/usr/share/AAVMF/AAVMF_CODE.fd").exists() {
+                "/usr/share/AAVMF/AAVMF_CODE.fd"
+            } else {
+                "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+            };
+            q.args(["-bios", fw]);
+            q.arg("-cdrom").arg(iso).args(["-boot", "d"]);
+            q
+        }
     }
-    // FAT32 on a SATA disk (AHCI), ext4 on NVMe.
-    let disk = |name: &str, id: &str| {
-        let file = iso.with_file_name(name);
-        format!("file={},if=none,format=raw,id={id}", file.display())
-    };
-    q.args([
-        "-device",
-        "ahci,id=ahci0",
-        "-drive",
-        &disk("fat.img", "fatdisk"),
-    ]);
-    q.args(["-device", "ide-hd,drive=fatdisk,bus=ahci0.0"]);
-    q.args([
-        "-drive",
-        &disk("ext4.img", "nvmedisk"),
-        "-device",
-        "nvme,serial=rustos,drive=nvmedisk",
-    ]);
-    // One card of each kind, each on its own QEMU user network (DHCP, DNS, NAT to the host);
-    // romfile= keeps the firmware from trying to boot from them.
-    for (i, card) in ["virtio-net-pci", "e1000", "e1000e"].iter().enumerate() {
-        let n = i + 2;
-        let net = format!("user,id=n{i},net=10.0.{n}.0/24,ipv6-net=fd00:{n}::/64");
-        q.args(["-netdev", &net]);
-        q.args(["-device", &format!("{card},netdev=n{i},romfile=")]);
-    }
-    if uefi {
-        q.args(["-bios", OVMF]);
-    }
-    q
 }
 
-/// What the guest reaches on the host, as 10.0.N.2:port or [fd00:N::2]:port (QEMU user networking forwards
-/// its router address to the host's loopback): HTTP serving busybox, and DNS answering
 /// DNS_NAME with DNS_ADDR.
 const HTTP_PORT: u16 = 18080;
 const DNS_PORT: u16 = 15353;
@@ -567,7 +661,7 @@ fn boot_test(iso: &Path) -> Result {
         let fw = if uefi { "UEFI" } else { "BIOS" };
         fresh_disks(iso)?;
         let start = Instant::now();
-        let mut child = qemu(iso, uefi)
+        let mut child = qemu(iso, uefi, Arch::X86_64)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
