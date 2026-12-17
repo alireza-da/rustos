@@ -67,6 +67,7 @@ fn main() {
 enum Arch {
     X86_64,
     Aarch64,
+    Riscv64,
 }
 
 impl Arch {
@@ -74,18 +75,21 @@ impl Arch {
         match self {
             Arch::X86_64 => "x86_64-unknown-none",
             Arch::Aarch64 => "aarch64-unknown-none",
+            Arch::Riscv64 => "riscv64gc-unknown-none-elf",
         }
     }
     fn iso_name(self) -> &'static str {
         match self {
             Arch::X86_64 => "os-x86_64.iso",
             Arch::Aarch64 => "os-aarch64.iso",
+            Arch::Riscv64 => "os-riscv64.iso",
         }
     }
     fn boot_efi(self) -> &'static str {
         match self {
             Arch::X86_64 => "BOOTX64.EFI",
             Arch::Aarch64 => "BOOTAA64.EFI",
+            Arch::Riscv64 => "BOOTRISCV64.EFI",
         }
     }
 }
@@ -96,6 +100,8 @@ fn try_main() -> Result {
     let uefi = args.iter().any(|a| a == "--uefi");
     let arch = if args.iter().any(|a| a == "--aarch64") {
         Arch::Aarch64
+    } else if args.iter().any(|a| a == "--riscv64") {
+        Arch::Riscv64
     } else {
         Arch::X86_64
     };
@@ -114,7 +120,9 @@ fn try_main() -> Result {
             host_servers()?;
             boot_test(&iso)
         }
-        _ => Err("usage: cargo xtask <build|run|test> [--release] [--uefi] [--aarch64]".into()),
+        _ => Err(
+            "usage: cargo xtask <build|run|test> [--release] [--uefi] [--aarch64|--riscv64]".into(),
+        ),
     }
 }
 
@@ -232,6 +240,22 @@ fn build(release: bool, arch: Arch) -> Result<PathBuf> {
             root_tree(&target.join("rootdir"), root, &hello, &glibc_hello)?;
         }
         Arch::Aarch64 => {
+            // UEFI-only ISO for QEMU virt.
+            sh(Command::new("xorriso")
+                .args(["-as", "mkisofs", "-quiet", "-R", "-r", "-J"])
+                .args(["-hfsplus", "-apm-block-size", "2048"])
+                .args([
+                    "--efi-boot",
+                    "boot/limine/limine-uefi-cd.bin",
+                    "-efi-boot-part",
+                    "--efi-boot-image",
+                ])
+                .arg("--protective-msdos-label")
+                .arg(&iso_root)
+                .arg("-o")
+                .arg(&iso))?;
+        }
+        Arch::Riscv64 => {
             // UEFI-only ISO for QEMU virt.
             sh(Command::new("xorriso")
                 .args(["-as", "mkisofs", "-quiet", "-R", "-r", "-J"])
@@ -554,6 +578,32 @@ fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
                 "/usr/share/AAVMF/AAVMF_CODE.fd"
             } else {
                 "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+            };
+            q.args(["-bios", fw]);
+            q.arg("-cdrom").arg(iso).args(["-boot", "d"]);
+            q
+        }
+        Arch::Riscv64 => {
+            let mut q = Command::new("qemu-system-riscv64");
+            q.args([
+                "-M",
+                "virt",
+                "-cpu",
+                "rv64",
+                "-m",
+                "512M",
+                "-nographic",
+                "-serial",
+                "mon:stdio",
+                "-no-reboot",
+            ]);
+            q.args(["-accel", "tcg"]);
+            let fw = if Path::new("/usr/share/riscv64-linux-.../QEMU_EFI.fd").exists() {
+                "/usr/share/riscv64-linux-.../QEMU_EFI.fd"
+            } else if Path::new("/usr/share/qemu-efi-riscv64/QEMU_EFI.fd").exists() {
+                "/usr/share/qemu-efi-riscv64/QEMU_EFI.fd"
+            } else {
+                "/usr/share/riscv64-open-sbi/fw_jump.bin"
             };
             q.args(["-bios", fw]);
             q.arg("-cdrom").arg(iso).args(["-boot", "d"]);
