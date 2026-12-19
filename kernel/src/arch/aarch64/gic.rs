@@ -16,15 +16,24 @@ pub(crate) const IRQ_SPURIOUS: u32 = 1023;
 /// - Enables Group 1 interrupts at EL1.
 /// - Arms the physical timer to fire every 10 ms (100 Hz).
 pub fn init() {
+    super::putc(b'G');
+    super::putc(b'0');
+    super::putc(b'\n');
     // No priority filtering: allow all priorities through.
     unsafe {
         core::arch::asm!("msr icc_pmr_el1, {0}", in(reg) 0xffu8, options(nomem));
     }
+    super::putc(b'G');
+    super::putc(b'1');
+    super::putc(b'\n');
     // Enable Group 1 interrupts at EL1 (the timer is Group 1).
     unsafe {
         core::arch::asm!("msr icc_ctlr_el1, {0}", in(reg) 2u32, options(nomem));
         core::arch::asm!("isb", options(nomem));
     }
+    super::putc(b'G');
+    super::putc(b'2');
+    super::putc(b'\n');
 
     // Arm the physical timer: fire every 10 ms.
     let freq: u64;
@@ -35,6 +44,9 @@ pub fn init() {
             options(nomem, nostack, preserves_flags)
         );
     }
+    super::putc(b'G');
+    super::putc(b'3');
+    super::putc(b'\n');
     if freq != 0 {
         let interval = freq / 100; // 100 Hz = 10 ms
         unsafe {
@@ -47,6 +59,9 @@ pub fn init() {
             core::arch::asm!("msr cntp_ctl_el0, {ctl}", ctl = in(reg) ctl, options(nomem));
         }
     }
+    super::putc(b'G');
+    super::putc(b'4');
+    super::putc(b'\n');
 }
 
 /// Re-arm the physical timer for the next 10 ms interval.

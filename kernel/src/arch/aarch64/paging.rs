@@ -115,13 +115,49 @@ pub fn init() {
     decode_mair();
     // Ensure HEAP_BASE and MMIO_BASE top-level entries exist.
     let root = *KERNEL_ROOT;
-    for region in [super::HEAP_BASE, super::MMIO_BASE] {
-        let i = (region >> 39) & 0x1ff;
-        let entry = unsafe { &mut *table_virt(root).add(i) };
-        if *entry & 0b11 != 0b11 {
-            let frame = mm::alloc_frame().expect("out of memory");
-            unsafe { zero_table(frame) };
-            *entry = (frame & ADDR_MASK) | VALID;
+    let hhdm_offset = mm::phys_to_virt(0);
+    // Debug output via UART (already mapped in early_init before paging::init)
+    {
+        let hex_chars = b"0123456789abcdef";
+        let mut put_hex = |val: u64| {
+            for i in (0..16).rev() {
+                let nibble = ((val >> (i * 4)) & 0xf) as usize;
+                super::putc(hex_chars[nibble]);
+            }
+        };
+        let mut put_str = |s: &str| {
+            for &b in s.as_bytes() {
+                super::putc(b);
+            }
+        };
+        put_str("paging: KERNEL_ROOT=");
+        put_hex(root);
+        super::putc(b'\n');
+        put_str("paging: HHDM offset=");
+        put_hex(hhdm_offset);
+        super::putc(b'\n');
+        for region in [super::HEAP_BASE, super::MMIO_BASE] {
+            let i = (region >> 39) & 0x1ff;
+            let entry = unsafe { &mut *table_virt(root).add(i) };
+            let val = *entry;
+            put_str("paging: region=");
+            put_hex(region as u64);
+            put_str(", idx=");
+            put_hex(i as u64);
+            put_str(", entry=");
+            put_hex(val);
+            super::putc(b'\n');
+            if *entry & 0b11 != 0b11 {
+                let frame = mm::alloc_frame().expect("out of memory");
+                let virt = mm::phys_to_virt(frame);
+                put_str("paging: alloc frame=");
+                put_hex(frame);
+                put_str(", virt=");
+                put_hex(virt);
+                super::putc(b'\n');
+                unsafe { zero_table(frame) };
+                *entry = (frame & ADDR_MASK) | VALID;
+            }
         }
     }
 }

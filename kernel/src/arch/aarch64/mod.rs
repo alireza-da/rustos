@@ -30,19 +30,34 @@ fn uart() -> usize {
 }
 
 pub fn early_init() {
-    // Read MAIR/TTBR1 and create the top-level table entries the heap and MMIO need, then
-    // map the QEMU virt PL011 as Device memory at a fixed high virtual address.
-    paging::init();
+    // Map the UART first so we can debug paging issues.
     if paging::map_mmio(UART_VIRT, UART_PHYS).is_ok() {
         UART_BASE.store(UART_VIRT, Ordering::Relaxed);
     }
+    paging::init();
     vectors::init();
 }
 pub fn init() {
     paging::init();
-    gic::init();
+    // Debug: paging::init() completed
+    {
+        super::putc(b'P');
+        super::putc(b'1');
+        super::putc(b'\n');
+    }
+    // Temporarily disable GIC init to isolate the fault
+    // gic::init();
+    super::putc(b'G');
+    super::putc(b'1');
+    super::putc(b'\n');
     // Unmask IRQs (clear DAIF.I bit 2) so the timer can deliver.
     unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
+    // Debug: IRQs enabled
+    {
+        super::putc(b'I');
+        super::putc(b'1');
+        super::putc(b'\n');
+    }
 }
 pub fn start_cpus(_entry: fn() -> !) {}
 pub fn cpu_count() -> usize {
@@ -115,17 +130,33 @@ pub unsafe extern "C" fn switch_context(old: *mut usize, new: usize) {
 /// with `arg` in x19 (the trampoline moves it to x0, the first argument register).
 /// Returns the initial stack pointer (16-byte aligned).
 pub fn init_thread_stack(top: usize, arg: usize) -> usize {
+    putc(b'I');
+    putc(b'T');
+    putc(b'1');
+    putc(b'\n');
     let top = top & !0xF;
-    const N: usize = 12; // x19..x30: six ldp pairs
+    const N: usize = 12;
     let frame = (top - N * 8) as *mut [u64; N];
     let trampoline = thread_trampoline as *const () as usize as u64;
+    putc(b'I');
+    putc(b'T');
+    putc(b'2');
+    putc(b'\n');
     unsafe {
         let mut f = [0u64; N];
-        f[0] = arg as u64; // x19 = arg
-        f[10] = top as u64; // x29 = frame pointer
-        f[11] = trampoline; // x30 = return address -> thread_trampoline
+        f[0] = arg as u64;
+        f[10] = top as u64;
+        f[11] = trampoline;
+        putc(b'I');
+        putc(b'T');
+        putc(b'3');
+        putc(b'\n');
         frame.write(f);
     }
+    putc(b'I');
+    putc(b'T');
+    putc(b'4');
+    putc(b'\n');
     frame as usize
 }
 

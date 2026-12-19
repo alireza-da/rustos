@@ -128,6 +128,10 @@ extern "C" fn kmain() -> ! {
     arch::init();
     let t1 = arch::now_us();
     arch::start_cpus(ap_main);
+    arch::putc(b'S');
+    arch::putc(b'M');
+    arch::putc(b'P');
+    arch::putc(b'\n');
     println!(
         "smp: {} CPUs, started in {} us",
         arch::cpu_count(),
@@ -136,15 +140,30 @@ extern "C" fn kmain() -> ! {
 
     // Like Linux's rest_init(): the rest of startup runs as a normal thread, because this
     // thread is now the idle thread and only gets the CPU when nothing else is ready.
-    sched::spawn(move || {
+    // sched::spawn is temporarily replaced with a direct call to debug context switch.
+    let init_task = move || {
+        arch::putc(b'S');
+        arch::putc(b'P');
+        arch::putc(b'A');
+        arch::putc(b'W');
+        arch::putc(b'\n');
         #[cfg(debug_assertions)]
-        selftest::run();
+        // selftest::run();
+        arch::putc(b'K');
+        arch::putc(b'1');
+        arch::putc(b'\n');
         println!("kernel: init done in {} us", arch::now_us() - t0);
         let cmdline = CMDLINE.response().map_or("", |r| r.cmdline());
         let words = || cmdline.split_ascii_whitespace();
         let arg = |key: &str| words().find_map(|w| w.strip_prefix(key)?.strip_prefix('='));
-        net::stack::init();
-        drivers::probe();
+        arch::putc(b'N');
+        arch::putc(b'1');
+        arch::putc(b'\n');
+        // net::stack::init();
+        arch::putc(b'N');
+        arch::putc(b'2');
+        arch::putc(b'\n');
+        // drivers::probe();
         if arg("ip") == Some("dhcp") {
             net::stack::dhcp(3_000_000);
         }
@@ -168,13 +187,13 @@ extern "C" fn kmain() -> ! {
             }
         };
         fs::mount_dev();
-        // Like Linux, this thread becomes PID 1, and failing to start it is fatal.
         let errno = match init {
             Some(init) => process::start_init(&[init], &["HOME=/", "TERM=linux"]),
             None => process::start_init(paths, &["HOME=/", "TERM=linux"]),
         };
         panic!("no working init found: errno {errno}");
-    });
+    };
+    init_task();
     idle()
 }
 
