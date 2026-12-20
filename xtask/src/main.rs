@@ -97,6 +97,7 @@ fn try_main() -> Result {
     let args: Vec<String> = env::args().skip(1).collect();
     let release = args.iter().any(|a| a == "--release");
     let uefi = args.iter().any(|a| a == "--uefi");
+    let direct = args.iter().any(|a| a == "--direct");
     let arch = if args.iter().any(|a| a == "--aarch64") {
         Arch::Aarch64
     } else if args.iter().any(|a| a == "--riscv64") {
@@ -104,29 +105,38 @@ fn try_main() -> Result {
     } else {
         Arch::X86_64
     };
+    if direct && !matches!(arch, Arch::Aarch64) {
+        return Err("--direct requires --aarch64".into());
+    }
     match args.first().map(String::as_str) {
-        Some("build") => build(release, arch).map(drop),
+        Some("build") => build(release, arch, direct).map(drop),
         Some("run") => {
-            let iso = build(release, arch)?;
+            let image = build(release, arch, direct)?;
             if matches!(arch, Arch::X86_64) {
-                fresh_disks(&iso)?;
+                fresh_disks(&image)?;
                 host_servers()?;
             }
-            sh(&mut qemu(&iso, uefi, arch))
+            let mut q = if direct {
+                qemu_direct(&image)
+            } else {
+                qemu(&image, uefi, arch)
+            };
+            sh(&mut q)
         }
         Some("test") => {
-            let iso = build(release, arch)?;
+            let image = build(release, arch, direct)?;
             if matches!(arch, Arch::Aarch64) {
-                boot_smoke_aarch64(&iso)
+                boot_smoke_aarch64(&image, direct)
             } else if matches!(arch, Arch::Riscv64) {
-                boot_smoke_riscv64(&iso)
+                boot_smoke_riscv64(&image)
             } else {
                 host_servers()?;
-                boot_test(&iso)
+                boot_test(&image)
             }
         }
         _ => Err(
-            "usage: cargo xtask <build|run|test> [--release] [--uefi] [--aarch64|--riscv64]".into(),
+            "usage: cargo xtask <build|run|test> [--release] [--uefi] [--direct] [--aarch64|--riscv64]"
+                .into(),
         ),
     }
 }
@@ -174,8 +184,9 @@ fn sh(cmd: &mut Command) -> Result {
     Ok(())
 }
 
-/// Builds the kernel and /init and packs them into a bootable ISO.
-fn build(release: bool, arch: Arch) -> Result<PathBuf> {
+/// Builds the kernel and /init and packs them into a bootable ISO (or the
+/// aarch64 direct-boot ELF when `direct` is set).
+fn build(release: bool, arch: Arch, direct: bool) -> Result<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let target = root.join("target");
 
@@ -205,7 +216,7 @@ fn build(release: bool, arch: Arch) -> Result<PathBuf> {
             GLIBC_TARGET,
         ]))?;
     }
-    if matches!(arch, Arch::Aarch64) {
+    let initramfs = if matches!(arch, Arch::Aarch64) {
         sh(Command::new(&cargo_bin).current_dir(root).args([
             "build",
             "-q",
@@ -215,6 +226,30 @@ fn build(release: bool, arch: Arch) -> Result<PathBuf> {
             "--target",
             arch.target(),
         ]))?;
+        let init = target.join(arch.target()).join("release/init-aarch64");
+        let path = target.join("initramfs-aarch64.cpio");
+        fs::write(&path, newc_initramfs(&fs::read(init)?))?;
+        Some(path)
+    } else {
+        None
+    };
+
+    if direct {
+        let initramfs = initramfs.as_ref().unwrap();
+        let mut stub = Command::new(&cargo_bin);
+        stub.current_dir(root).args([
+            "build",
+            "-q",
+            "-p",
+            "boot-aarch64",
+            "--target",
+            "aarch64-unknown-none",
+            "--release",
+        ]);
+        stub.env("KERNEL_ELF", fs::canonicalize(&kernel)?);
+        stub.env("INITRAMFS", fs::canonicalize(initramfs)?);
+        sh(&mut stub)?;
+        return Ok(target.join("aarch64-unknown-none/release/boot-aarch64"));
     }
 
     // Directory name carries the tag, so bumping LIMINE_TAG refetches.
@@ -294,10 +329,9 @@ fn build(release: bool, arch: Arch) -> Result<PathBuf> {
             root_tree(&target.join("rootdir"), root, &hello, &glibc_hello)?;
         }
         Arch::Aarch64 => {
-            let init = target.join(arch.target()).join("release/init-aarch64");
-            fs::write(
+            fs::copy(
+                initramfs.as_ref().unwrap(),
                 iso_root.join("boot/initramfs.cpio"),
-                newc_initramfs(&fs::read(&init)?),
             )?;
             // UEFI-only ISO for QEMU virt.
             sh(Command::new("xorriso")
@@ -547,6 +581,34 @@ fn check_disks(target: &Path) -> Result {
     Ok(())
 }
 
+/// KVM works for aarch64 guests only on an aarch64 host.
+fn aarch64_kvm() -> bool {
+    env::consts::ARCH == "aarch64" && Path::new("/dev/kvm").exists()
+}
+
+/// Boots an aarch64 direct-boot ELF under QEMU without UEFI or Limine.
+fn qemu_direct(elf: &Path) -> Command {
+    let mut q = Command::new("qemu-system-aarch64");
+    q.args([
+        "-M",
+        "virt",
+        "-cpu",
+        "cortex-a57",
+        "-smp",
+        "1",
+        "-m",
+        "512M",
+        "-nographic",
+        "-serial",
+        "mon:stdio",
+        "-no-reboot",
+        "-accel",
+        "tcg",
+    ]);
+    q.arg("-kernel").arg(elf);
+    q
+}
+
 fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
     match arch {
         Arch::X86_64 => {
@@ -609,8 +671,6 @@ fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
             q.args([
                 "-M",
                 "virt",
-                "-cpu",
-                "cortex-a57",
                 "-smp",
                 "4",
                 "-m",
@@ -620,7 +680,11 @@ fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
                 "mon:stdio",
                 "-no-reboot",
             ]);
-            q.args(["-accel", "tcg"]);
+            if aarch64_kvm() {
+                q.args(["-cpu", "host", "-accel", "kvm"]);
+            } else {
+                q.args(["-cpu", "cortex-a57", "-accel", "tcg"]);
+            }
             let fw = if Path::new("/usr/share/AAVMF/AAVMF_CODE.fd").exists() {
                 "/usr/share/AAVMF/AAVMF_CODE.fd"
             } else {
@@ -759,10 +823,16 @@ fn dns_reply(q: &[u8]) -> Option<Vec<u8>> {
     Some(r)
 }
 
-/// Boots the aarch64 ISO and checks that the kernel and aarch64 userland selftest pass.
-fn boot_smoke_aarch64(iso: &Path) -> Result {
+/// Boots the aarch64 ISO (or direct-boot ELF) and checks that the kernel and
+/// aarch64 userland selftest pass.
+fn boot_smoke_aarch64(image: &Path, direct: bool) -> Result {
     let start = Instant::now();
-    let mut child = qemu(iso, false, Arch::Aarch64)
+    let mut cmd = if direct {
+        qemu_direct(image)
+    } else {
+        qemu(image, false, Arch::Aarch64)
+    };
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -804,7 +874,7 @@ fn boot_smoke_aarch64(iso: &Path) -> Result {
     let _ = child.kill();
     let _ = child.wait();
     if ok && off {
-        println!("aarch64: boot ok");
+        println!("aarch64: boot ok in {:.0?}", start.elapsed());
         Ok(())
     } else if ok {
         Err("aarch64: QEMU still running after power down".into())

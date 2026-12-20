@@ -37,13 +37,14 @@ rustos is aiming for Linux ABI compatibility (run unmodified Linux binaries such
 
 ## Known limitations
 
-- **aarch64 boot time (QEMU TCG, no KVM):** the AAVMF/QEMU_EFI firmware takes about 7 s, Limine about 0.5–1 s, and the kernel about 15–20 ms. Reaching a sub-5 s boot on this configuration needs KVM or a non-UEFI direct-boot path; neither is wired into `xtask` yet.
+- **aarch64 boot time (QEMU TCG, no KVM):** the Limine UEFI path spends about 7 s in AAVMF/QEMU_EFI firmware. The `--direct` path bypasses UEFI and Limine with a small boot stub and measured about 0.3 s release on QEMU TCG (1 CPU). The Limine path remains the full-featured UEFI/SMP path.
 - **riscv64:** boots to `kernel: init done` only; userland, copy-on-write/fork and the full page-fault/copy-user path are not implemented.
 
 ## Repository layout
 
 - `kernel/` — kernel (`no_std`, x86_64 bare-metal target). Arch-specific code lives under `kernel/src/arch/`.
-- `user/hello/` — small Rust/musl userspace test program (`/bin/hello`).
+- `boot/aarch64/` – minimal direct-boot stub for aarch64 (no UEFI/Limine).
+- `user/hello/` – small Rust/musl userspace test program (`/bin/hello`).
 - `rootfs/init` — busybox shell init script exercised by the boot test.
 - `xtask/` — host build/run/test tool (`cargo xtask ...`).
 
@@ -67,6 +68,11 @@ cargo xtask test
 cargo xtask run --aarch64
 cargo xtask test --aarch64
 
+# aarch64 direct boot (no UEFI/Limine, embedded kernel + initramfs, 1 CPU)
+cargo xtask run --aarch64 --direct
+cargo xtask test --aarch64 --direct
+cargo xtask test --release --aarch64 --direct
+
 # riscv64: build / boot / smoke test (Limine UEFI on QEMU virt)
 cargo xtask run --riscv64
 cargo xtask test --riscv64
@@ -76,6 +82,7 @@ cargo xtask build --release
 cargo xtask test --uefi
 cargo xtask test --release
 cargo xtask test --release --aarch64
+cargo xtask test --release --aarch64 --direct
 cargo xtask test --release --riscv64
 ```
 
