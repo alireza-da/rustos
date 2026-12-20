@@ -1,4 +1,4 @@
-//! RISC-V trap handling: mtvec-based trap vector, fault dump, and SVC (ecall) syscall dispatch.
+//! RISC-V S-mode trap handling: trap vector, fault dump, timer and ecall dispatch.
 
 use core::arch::global_asm;
 
@@ -38,9 +38,9 @@ global_asm!(
     "sd s9, 192(sp)",
     "sd s10, 200(sp)",
     "sd s11, 208(sp)",
-    "csrr t0, mcause",
+    "csrr t0, scause",
     "sd t0, 216(sp)",
-    "csrr t0, mtval",
+    "csrr t0, stval",
     "sd t0, 224(sp)",
     "csrr t0, sepc",
     "sd t0, 232(sp)",
@@ -48,7 +48,7 @@ global_asm!(
     "sd t0, 240(sp)",
     "mv a0, sp",
     "call riscv_trap_handler",
-    // Restore registers and mret.
+    // Restore registers and return from the trap.
     "ld ra, 0(sp)",
     "ld sp, 8(sp)",
     "ld gp, 16(sp)",
@@ -76,16 +76,12 @@ global_asm!(
     "ld s9, 192(sp)",
     "ld s10, 200(sp)",
     "ld s11, 208(sp)",
-    "ld t0, 216(sp)",
-    "csrw mcause, t0",
-    "ld t0, 224(sp)",
-    "csrw mtval, t0",
     "ld t0, 232(sp)",
     "csrw sepc, t0",
     "ld t0, 240(sp)",
     "csrw sstatus, t0",
     "addi sp, sp, 256",
-    "mret",
+    "sret",
 );
 
 /// Trap frame layout must match the save/restore sequence above.
@@ -119,8 +115,8 @@ pub struct TrapFrame {
     pub s9: u64,
     pub s10: u64,
     pub s11: u64,
-    pub mcause: u64,
-    pub mtval: u64,
+    pub scause: u64,
+    pub stval: u64,
     pub sepc: u64,
     pub sstatus: u64,
 }
@@ -137,20 +133,27 @@ enum TrapAction {
     ReturnToUser = 1,
 }
 
+const SCAUSE_INTERRUPT: u64 = 1 << 63;
+const IRQ_S_TIMER: u64 = 5;
+
 pub fn init() {
     let base = unsafe { &__riscv_trap_vector as *const u8 as usize };
-    // mtvec = vector base (direct mode).
     unsafe {
-        core::arch::asm!("csrw mtvec, {base}", base = in(reg) base, options(nomem));
+        core::arch::asm!("csrw stvec, {base}", base = in(reg) base, options(nomem));
     }
-    // Enable user traps (UT bit in mstatus is for machine mode; at S-mode we set
-    // SPP/SPV in sstatus via enter_user; the trap vector handles S-mode traps).
-    // Also delegate all traps to S-mode (already there at S-mode).
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn riscv_trap_handler(tf: &mut TrapFrame) -> TrapAction {
-    match tf.mcause {
+    if tf.scause & SCAUSE_INTERRUPT != 0 {
+        if tf.scause & !SCAUSE_INTERRUPT == IRQ_S_TIMER {
+            super::timer_tick();
+            crate::sched::tick();
+            return TrapAction::ReturnToUser;
+        }
+        return TrapAction::ReturnToUser;
+    }
+    match tf.scause {
         // ecall from U-mode = 8 (environment call from user).
         8 => {
             let nr = tf.a7 as usize;
@@ -177,6 +180,11 @@ pub extern "C" fn riscv_trap_handler(tf: &mut TrapFrame) -> TrapAction {
             tf.sepc = regs.sepc.wrapping_add(4);
             TrapAction::ReturnToUser
         }
+        // ecall from S-mode = 9: not a syscall, but a software trap.
+        9 => {
+            tf.sepc = tf.sepc.wrapping_add(4);
+            TrapAction::ReturnToUser
+        }
         _ => {
             trap_dump(tf);
             TrapAction::Halt
@@ -199,18 +207,18 @@ fn trap_dump(tf: &TrapFrame) {
             Ok(())
         }
     }
-    let mcause = tf.mcause;
-    let is_instr = mcause & (1 << 63) != 0;
-    let code = mcause & 0xfff;
+    let scause = tf.scause;
+    let is_instr = scause & (1 << 63) != 0;
+    let code = scause & 0xfff;
     let mut out = RawConsole;
     let _ = writeln!(out, "\n!! riscv trap");
     let _ = writeln!(
         out,
-        "mcause={:#x} {} sepc={:#x} mtval={:#x}",
-        mcause,
-        if is_instr { "instruction" } else { "exception" },
+        "scause={:#x} {} sepc={:#x} stval={:#x}",
+        scause,
+        if is_instr { "interrupt" } else { "exception" },
         tf.sepc,
-        tf.mtval
+        tf.stval
     );
     match code {
         0 => {
@@ -242,9 +250,6 @@ fn trap_dump(tf: &TrapFrame) {
         }
         9 => {
             let _ = writeln!(out, "cause: ecall from s-mode");
-        }
-        10 => {
-            let _ = writeln!(out, "cause: ecall from m-mode");
         }
         11 => {
             let _ = writeln!(out, "cause: instruction page fault");

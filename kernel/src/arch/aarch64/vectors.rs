@@ -1,14 +1,15 @@
 //! AArch64 exception vectors and a fault dump over the PL011 UART.
 //!
 //! The vector table saves the full general-purpose register state plus ELR/SPSR/ESR/FAR
-//! into an `ExceptionFrame` on the current stack before entering Rust. Sync/SError/FIQ
-//! faults print the frame and halt; IRQs are routed to a Rust handler so the timer can be
-//! added without touching the assembly.
+//! and the user stack pointer into an `ExceptionFrame` on the kernel stack before
+//! entering Rust. Sync/SError/FIQ faults either return to the interrupted context (SVC,
+//! handled page fault, copy_user fixup) or print the frame and halt. IRQs are routed to
+//! the GIC/timer handler.
 
 use core::arch::global_asm;
 use core::fmt::Write;
 
-use crate::arch::aarch64::gic;
+use crate::signal::{self, SIGILL, SIGKILL, SIGSEGV};
 use crate::syscall;
 
 /// Result of a synchronous exception handler.
@@ -16,7 +17,7 @@ use crate::syscall;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExceptionAction {
     Halt = 0,
-    ReturnToUser = 1,
+    Return = 1,
 }
 
 global_asm!(
@@ -25,42 +26,43 @@ global_asm!(
     ".global aarch64_vectors",
     "aarch64_vectors:",
     // Current EL with SP0
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_same",
     ".balign 128",
     "b aarch64_vec_irq",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_same",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_same",
     ".balign 128",
     // Current EL with SPx (EL1h)
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_same",
     ".balign 128",
     "b aarch64_vec_irq",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_same",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_same",
     ".balign 128",
     // Lower EL using AArch64
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_lower",
     ".balign 128",
     "b aarch64_vec_irq",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_lower",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_lower",
     ".balign 128",
-    // Lower EL using AArch32
-    "b aarch64_vec_sync",
+    // Lower EL using AArch32 (unsupported, but route to the lower sync handler)
+    "b aarch64_vec_sync_lower",
     ".balign 128",
     "b aarch64_vec_irq",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_lower",
     ".balign 128",
-    "b aarch64_vec_sync",
+    "b aarch64_vec_sync_lower",
     ".balign 128",
     "",
+    // Layout: x[0..31] at 0..247, elr=248, spsr=256, esr=264, far=272, sp_el0=280.
     ".macro SAVE_FRAME",
     "sub sp, sp, #288",
     "stp x0, x1, [sp, #0]",
@@ -87,7 +89,7 @@ global_asm!(
     "str x0, [sp, #264]",
     "mrs x0, far_el1",
     "str x0, [sp, #272]",
-    "add x0, sp, #288",
+    "mrs x0, sp_el0",
     "str x0, [sp, #280]",
     ".endm",
     "",
@@ -96,6 +98,8 @@ global_asm!(
     "msr elr_el1, x0",
     "ldr x0, [sp, #256]",
     "msr spsr_el1, x0",
+    "ldr x0, [sp, #280]",
+    "msr sp_el0, x0",
     "ldp x0, x1, [sp, #0]",
     "ldp x2, x3, [sp, #16]",
     "ldp x4, x5, [sp, #32]",
@@ -116,38 +120,14 @@ global_asm!(
     "eret",
     ".endm",
     "",
-    "aarch64_vec_sync:",
+    "aarch64_vec_sync_same:",
+    "aarch64_vec_sync_lower:",
     "SAVE_FRAME",
-    "mov x0, sp",  // x0 = &ExceptionFrame
-    "mov x19, x0", // save &frame in callee-saved x19
+    "mov x0, sp",
     "bl aarch64_sync_exception",
-    "cmp x0, #1", // ExceptionAction::ReturnToUser?
-    "bne 1f",     // no: halt (dump already printed)
-    // yes: restore all registers from stack frame (sp still points to ExceptionFrame)
-    // Load x1-x30 (skip x0, loaded last)
-    "ldp x1, x2, [sp, #8]",
-    "ldp x3, x4, [sp, #24]",
-    "ldp x5, x6, [sp, #40]",
-    "ldp x7, x8, [sp, #56]",
-    "ldp x9, x10, [sp, #72]",
-    "ldp x11, x12, [sp, #88]",
-    "ldp x13, x14, [sp, #104]",
-    "ldp x15, x16, [sp, #120]",
-    "ldp x17, x18, [sp, #136]",
-    "ldp x19, x20, [sp, #152]",
-    "ldp x21, x22, [sp, #168]",
-    "ldp x23, x24, [sp, #184]",
-    "ldp x25, x26, [sp, #200]",
-    "ldp x27, x28, [sp, #216]",
-    "ldr x29, [sp, #232]",
-    "ldr x30, [sp, #240]",
-    "ldr x0, [sp]", // x0 loaded last
-    // Restore ELR and SPSR
-    "ldr x1, [sp, #248]",
-    "msr elr_el1, x1",
-    "ldr x1, [sp, #256]",
-    "msr spsr_el1, x1",
-    "eret",
+    "cmp x0, #1",
+    "bne 1f",
+    "RESTORE_FRAME",
     "1:",
     "wfi",
     "b 1b",
@@ -261,21 +241,79 @@ fn dump(frame: &ExceptionFrame, banner: &str) {
     let _ = writeln!(out, "x30={:#018x}", frame.x[30]);
 }
 
+/// Whether `spsr` came from EL0 (AArch64).
+fn from_user(spsr: u64) -> bool {
+    spsr & 0xf == 0
+}
+
+/// Whether interrupts were enabled in the interrupted context.
+fn irqs_were_on(spsr: u64) -> bool {
+    spsr & (1 << 7) == 0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn aarch64_sync_exception(frame: &mut ExceptionFrame) -> ExceptionAction {
     let ec = (frame.esr >> 26) & 0x3f;
+    let user = from_user(frame.spsr);
     match ec {
-        0x15 | 0x16 => {
-            // SVC from EL0 (AArch64 or AArch32): dispatch Linux syscall.
-            // x8 = syscall number, x0-x6 = arguments, x0 = return value on exit.
+        0x15 | 0x16 if user => {
             handle_svc(frame);
-            ExceptionAction::ReturnToUser
+            ExceptionAction::Return
         }
+        0x20 | 0x21 | 0x24 | 0x25 => handle_abort(frame, ec, user),
         _ => {
+            if user {
+                let sig = if ec == 0x07 { SIGILL } else { SIGSEGV };
+                signal::fatal(
+                    sig,
+                    format_args!("{} at elr {:#x}", exception_class(frame.esr), frame.elr),
+                );
+            }
             dump(frame, "aarch64 sync exception");
             ExceptionAction::Halt
         }
     }
+}
+
+/// Demand paging / copy-on-write and copy_user fault fixup for instruction and data aborts.
+fn handle_abort(frame: &mut ExceptionFrame, ec: u64, user: bool) -> ExceptionAction {
+    let addr = frame.far as usize;
+    let exec = ec == 0x20 || ec == 0x21;
+    let write = !exec && (frame.esr >> 6) & 1 != 0;
+    let user_addr = addr < super::USER_END;
+    // Serve demand paging (including copy_user touching a not-yet-present user page) when
+    // the interrupted context could take a fault, i.e. wasn't running under an IrqMutex.
+    if user_addr && irqs_were_on(frame.spsr) {
+        super::irq_restore(true);
+        let served = crate::vm::handle_fault(addr, write, exec);
+        super::irq_save();
+        if user && matches!(served, Err(crate::vm::Fault::NoMemory)) {
+            signal::fatal(SIGKILL, format_args!("out of memory, address {addr:#x}"));
+        }
+        if served.is_ok() {
+            return ExceptionAction::Return;
+        }
+    }
+    if !user
+        && user_addr
+        && let Some(fixup) = super::user_copy_fixup(frame.elr)
+    {
+        frame.elr = fixup;
+        return ExceptionAction::Return;
+    }
+    if user {
+        let what = if exec {
+            "instruction abort"
+        } else {
+            "segmentation fault"
+        };
+        signal::fatal(
+            SIGSEGV,
+            format_args!("{what}, address {addr:#x} at elr {:#x}", frame.elr),
+        );
+    }
+    dump(frame, "aarch64 sync exception");
+    ExceptionAction::Halt
 }
 
 /// Handle an SVC from EL0: dispatch the Linux system call and write the result back
@@ -290,36 +328,52 @@ fn handle_svc(frame: &mut ExceptionFrame) {
         frame.x[4] as usize,
         frame.x[5] as usize,
     ];
-    // Build a UserRegs view of the frame for the syscall dispatcher.
     let mut regs = crate::arch::UserRegs {
         x: frame.x,
         sp: frame.sp,
         elr: frame.elr,
         spsr: frame.spsr,
     };
-    let original_elr = regs.elr;
+    // ELR already points past the 4-byte SVC instruction (the SVC preferred return address):
+    // fork copies these registers into the child, and restart() subtracts 4 to re-execute it.
+    super::irq_restore(true);
     let result = syscall::dispatch(nr, args, &mut regs);
-    // Write results back into the exception frame for eret.
+    regs.set_return(result as usize);
+    signal::on_syscall_return(&mut regs, nr);
+    if regs.elr >= super::USER_END as u64 {
+        signal::fatal(SIGSEGV, format_args!("bad return address {:#x}", regs.elr));
+    }
+    super::irq_save();
     frame.x = regs.x;
-    frame.x[0] = result as u64;
     frame.sp = regs.sp;
     frame.elr = regs.elr;
     frame.spsr = regs.spsr;
-    // Advance ELR past the 4-byte SVC instruction unless restart() was called
-    // (restart sets ELR back to the SVC so it is re-executed).
-    if regs.elr == original_elr {
-        frame.elr = frame.elr.wrapping_add(4);
-    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn aarch64_irq_exception(frame: &mut ExceptionFrame) -> () {
-    let irq = gic::irq_ack();
-    if irq != gic::IRQ_SPURIOUS {
-        if gic::is_timer_irq(irq) {
-            gic::timer_rearm();
-        }
-        gic::irq_eoi(irq);
+pub extern "C" fn aarch64_irq_exception(frame: &mut ExceptionFrame) {
+    if super::stopping() {
+        super::halt();
     }
-    let _ = frame;
+    let irq = super::gic::irq_ack();
+    if irq == super::gic::IRQ_SPURIOUS {
+        return;
+    }
+    let cpu = super::cpu_index();
+    if super::gic::is_timer_irq(irq) {
+        super::gic::timer_rearm();
+        if cpu == 0 {
+            super::bump_ticks();
+        }
+    }
+    super::gic::irq_eoi(irq);
+    if super::gic::is_timer_irq(irq) {
+        if cpu == 0 {
+            crate::tty::poll_input();
+        }
+        crate::sched::tick();
+        if from_user(frame.spsr) {
+            signal::on_user_tick();
+        }
+    }
 }

@@ -141,20 +141,33 @@ extern "C" fn kmain() -> ! {
     // Like Linux's rest_init(): the rest of startup runs as a normal thread, because this
     // thread is now the idle thread and only gets the CPU when nothing else is ready.
     sched::spawn(move || {
-        #[cfg(all(debug_assertions, target_arch = "x86_64"))]
+        #[cfg(debug_assertions)]
         selftest::run();
         println!("kernel: init done in {} us", arch::now_us() - t0);
-        net::stack::init();
-        drivers::probe();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(target_arch = "riscv64")]
         {
+            println!("riscv64: kernel boot ok (userland not yet)");
+            return;
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            net::stack::init();
+            drivers::probe();
+            #[cfg(target_arch = "x86_64")]
             let cmdline = CMDLINE.response().map_or("", |r| r.cmdline());
+            #[cfg(target_arch = "x86_64")]
             let words = || cmdline.split_ascii_whitespace();
+            #[cfg(target_arch = "x86_64")]
             let arg = |key: &str| words().find_map(|w| w.strip_prefix(key)?.strip_prefix('='));
+            #[cfg(target_arch = "x86_64")]
             if arg("ip") == Some("dhcp") {
                 net::stack::dhcp(3_000_000);
             }
+            #[cfg(target_arch = "x86_64")]
             let init = arg("init");
+            #[cfg(target_arch = "aarch64")]
+            let (init, paths): (Option<&str>, &[&str]) = (None, &["/init"]);
+            #[cfg(target_arch = "x86_64")]
             let paths: &[&str] = match arg("root") {
                 Some(root) => {
                     let read_only = words().any(|w| w == "ro");
@@ -173,6 +186,13 @@ extern "C" fn kmain() -> ! {
                     &["/init"]
                 }
             };
+            #[cfg(target_arch = "aarch64")]
+            {
+                let initramfs = MODULES
+                    .response()
+                    .and_then(|r| r.modules().first().copied());
+                fs::unpack_initramfs(initramfs.expect("no initramfs").data());
+            }
             fs::mount_dev();
             // Like Linux, this thread becomes PID 1, and failing to start it is fatal.
             let errno = match init {
@@ -193,17 +213,10 @@ fn ap_main() -> ! {
 }
 
 /// What each CPU's boot thread does from then on: run whatever is ready, else sleep until
-/// the next interrupt. Without a timer interrupt (no GIC wired yet for aarch64), poll the
-/// ARM generic timer so `sched::tick` gets called and threads can be preempted.
+/// the next interrupt.
 fn idle() -> ! {
-    let mut last_tick = arch::now_us();
     loop {
         sched::yield_now();
-        let now = arch::now_us();
-        if now.saturating_sub(last_tick) >= 10_000 {
-            sched::tick();
-            last_tick = now;
-        }
         arch::wait_for_interrupt();
     }
 }

@@ -1,71 +1,71 @@
-//! ARM Generic Interrupt Controller (GIC) and timer setup for QEMU `virt`.
+//! ARM GICv2 (QEMU `virt` default) and the generic physical timer.
 //!
-//! Uses the CPU-interface system registers (ICC_*, CNTP_*), which behave
-//! identically for GICv2 and GICv3 at EL1 — no MMIO accesses needed for MVP.
-//! The ARM generic physical timer is a per-CPU PPI (IRQ 27) that delivers
-//! directly to this CPU's GIC CPU interface.
+//! QEMU's `virt` machine defaults to a GICv2 (`arm,cortex-a15-gic`) at
+//! `0x0800_0000` (distributor) and `0x0801_0000` (CPU interface). The physical
+//! timer `CNTP` is PPI 30 on that machine.
+
+use core::ptr::{read_volatile, write_volatile};
+
+use super::{MMIO_BASE, paging};
 
 /// ARM generic physical timer interrupt ID (PPI, per CPU).
-pub const IRQ_PHYS_TIMER: u32 = 27;
-/// Spurious interrupt ID returned by ICC_IAR_EL1 when nothing is pending.
+pub const IRQ_PHYS_TIMER: u32 = 30;
+/// Spurious interrupt ID returned when nothing is pending.
 pub(crate) const IRQ_SPURIOUS: u32 = 1023;
 
-/// Initialise the GIC CPU interface and arm the ARM generic physical timer.
-///
-/// - Sets the priority mask to 0xff (no priority filtering).
-/// - Enables Group 1 interrupts at EL1.
-/// - Arms the physical timer to fire every 10 ms (100 Hz).
-pub fn init() {
-    super::putc(b'G');
-    super::putc(b'0');
-    super::putc(b'\n');
-    // No priority filtering: allow all priorities through.
-    unsafe {
-        core::arch::asm!("msr icc_pmr_el1, {0}", in(reg) 0xffu8, options(nomem));
-    }
-    super::putc(b'G');
-    super::putc(b'1');
-    super::putc(b'\n');
-    // Enable Group 1 interrupts at EL1 (the timer is Group 1).
-    unsafe {
-        core::arch::asm!("msr icc_ctlr_el1, {0}", in(reg) 2u32, options(nomem));
-        core::arch::asm!("isb", options(nomem));
-    }
-    super::putc(b'G');
-    super::putc(b'2');
-    super::putc(b'\n');
+const GICD_PHYS: u64 = 0x0800_0000;
+const GICC_PHYS: u64 = 0x0801_0000;
+const GICD_CTLR: usize = 0x000;
+const GICD_ISENABLER0: usize = 0x100;
+const GICD_SGIR: usize = 0xF00;
+const GICC_CTLR: usize = 0x000;
+const GICC_PMR: usize = 0x004;
+const GICC_IAR: usize = 0x00C;
+const GICC_EOIR: usize = 0x010;
 
-    // Arm the physical timer: fire every 10 ms.
-    let freq: u64;
+fn gicd() -> usize {
+    MMIO_BASE + GICD_PHYS as usize
+}
+
+fn gicc() -> usize {
+    MMIO_BASE + GICC_PHYS as usize
+}
+
+/// Initialise the GICv2 distributor, then this CPU's interface and timer.
+pub fn init() {
+    paging::map_mmio(gicd(), GICD_PHYS).expect("map GICD");
+    paging::map_mmio(gicc(), GICC_PHYS).expect("map GICC");
     unsafe {
-        core::arch::asm!(
-            "mrs {0}, cntfrq_el0",
-            out(reg) freq,
-            options(nomem, nostack, preserves_flags)
-        );
+        write_volatile((gicd() + GICD_CTLR) as *mut u32, 3);
     }
-    super::putc(b'G');
-    super::putc(b'3');
-    super::putc(b'\n');
-    if freq != 0 {
-        let interval = freq / 100; // 100 Hz = 10 ms
-        unsafe {
-            core::arch::asm!(
-                "msr cntp_tval_el0, {0}",
-                in(reg) interval as u32,
-                options(nomem)
-            );
-            let ctl: u64 = 1; // enable, imask=0
-            core::arch::asm!("msr cntp_ctl_el0, {ctl}", ctl = in(reg) ctl, options(nomem));
-        }
+    unsafe { core::arch::asm!("dsb sy", "isb", options(nostack)) };
+    init_cpu();
+}
+
+/// Per-CPU GICv2 state for an AP: banked PPI enable, CPU interface and physical timer.
+pub fn init_cpu() {
+    unsafe {
+        write_volatile((gicd() + GICD_ISENABLER0) as *mut u32, 1 << IRQ_PHYS_TIMER);
+        write_volatile((gicc() + GICC_PMR) as *mut u32, 0xff);
+        write_volatile((gicc() + GICC_CTLR) as *mut u32, 3);
     }
-    super::putc(b'G');
-    super::putc(b'4');
-    super::putc(b'\n');
+    unsafe { core::arch::asm!("dsb sy", "isb", options(nostack)) };
+    timer_rearm();
+    let ctl: u64 = 1; // ENABLE=1, IMASK=0
+    unsafe {
+        core::arch::asm!("msr cntp_ctl_el0, {ctl}", ctl = in(reg) ctl, options(nomem));
+    }
+}
+
+/// Sends software interrupt `id` to every other CPU (GICv2 target-list filter 1).
+pub fn send_sgi_others(id: u32) {
+    unsafe {
+        write_volatile((gicd() + GICD_SGIR) as *mut u32, (1 << 24) | (id & 0xf));
+        core::arch::asm!("dsb ishst", options(nostack));
+    }
 }
 
 /// Re-arm the physical timer for the next 10 ms interval.
-/// Called from the timer IRQ handler after the interrupt fires.
 pub fn timer_rearm() {
     let freq: u64;
     unsafe {
@@ -76,12 +76,12 @@ pub fn timer_rearm() {
         );
     }
     if freq != 0 {
-        let interval = freq / 100;
+        let interval = (freq / 100) as u64; // 100 Hz = 10 ms
         unsafe {
             core::arch::asm!(
                 "msr cntp_tval_el0, {0}",
-                in(reg) interval as u32,
-                options(nomem)
+                in(reg) interval,
+                options(nomem, nostack, preserves_flags)
             );
         }
     }
@@ -89,26 +89,12 @@ pub fn timer_rearm() {
 
 /// Acknowledge the current interrupt and return its ID.
 pub fn irq_ack() -> u32 {
-    let irq: u32;
-    unsafe {
-        core::arch::asm!(
-            "mrs {0}, icc_iar1_el1",
-            out(reg) irq,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    irq
+    unsafe { read_volatile((gicc() + GICC_IAR) as *const u32) }
 }
 
 /// End of interrupt for the given ID.
 pub fn irq_eoi(irq: u32) {
-    unsafe {
-        core::arch::asm!(
-            "msr icc_eoir1_el1, {0}",
-            in(reg) irq,
-            options(nomem)
-        );
-    }
+    unsafe { write_volatile((gicc() + GICC_EOIR) as *mut u32, irq) };
 }
 
 /// Returns `true` if `irq` is the physical timer interrupt.

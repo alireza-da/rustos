@@ -962,12 +962,18 @@ fn wait4(pid: isize, status: usize, options: usize, rusage: usize) -> Result {
 
 fn uname(buf: usize) -> Result {
     // struct utsname: six NUL-terminated 65-byte fields.
+    #[cfg(target_arch = "x86_64")]
+    let machine = "x86_64";
+    #[cfg(target_arch = "aarch64")]
+    let machine = "aarch64";
+    #[cfg(target_arch = "riscv64")]
+    let machine = "riscv64";
     let fields = [
         "Linux",
         "rustos",
         "6.6.0-rustos",
         "#1 SMP",
-        "x86_64",
+        machine,
         "(none)",
     ];
     let mut u = [0u8; 6 * 65];

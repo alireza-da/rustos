@@ -4,7 +4,7 @@ A small, open-source operating system written in Rust.
 
 rustos is aiming for Linux ABI compatibility (run unmodified Linux binaries such as busybox/musl), a monolithic kernel, and fast boot. The kernel boots with [Limine](https://github.com/limine-bootloader/limine) (UEFI + BIOS) and is developed QEMU-first.
 
-> Status: early/active development; x86_64 is the primary target and aarch64 has an MVP UEFI boot path. Interfaces and internals change frequently.
+> Status: early/active development; x86_64 is the primary target, aarch64 boots to a userland selftest, and riscv64 boots to kernel init. Interfaces and internals change frequently.
 
 ## Goals
 
@@ -32,10 +32,13 @@ rustos is aiming for Linux ABI compatibility (run unmodified Linux binaries such
 - Netlink multicast groups > 32 are supported via `NETLINK_ADD/DROP_MEMBERSHIP`.
 - `/proc/net/ipv6_route` is provided (so `busybox route -A inet6` can read it).
 
+- **aarch64:** Limine UEFI boot, GICv2 + physical timer, user/kernel paging, syscalls/signals, SMP and an initramfs `/init` selftest. Device and userspace parity with x86_64 are still in progress.
+- **riscv64:** Limine UEFI boot to kernel init with S-mode traps, the SBI timer, paging for the kernel heap/MMIO, kernel threads and the preemptive scheduler. Userland is not supported yet.
+
 ## Known limitations
 
-- **aarch64:** Limine UEFI boot, paging, exceptions, kernel threads and scheduler context switching are working in the MVP smoke test. GIC/timer interrupt-driven scheduling, userland/initramfs, SMP and device parity are still in progress.
-- **riscv64:** scaffolding only; boot has not been completed yet.
+- **aarch64 boot time (QEMU TCG, no KVM):** the AAVMF/QEMU_EFI firmware takes about 7 s, Limine about 0.5–1 s, and the kernel about 15–20 ms. Reaching a sub-5 s boot on this configuration needs KVM or a non-UEFI direct-boot path; neither is wired into `xtask` yet.
+- **riscv64:** boots to `kernel: init done` only; userland, copy-on-write/fork and the full page-fault/copy-user path are not implemented.
 
 ## Repository layout
 
@@ -48,7 +51,7 @@ rustos is aiming for Linux ABI compatibility (run unmodified Linux binaries such
 
 The kernel is built by `xtask` for its own target (a plain workspace build only touches host tooling).
 
-Prerequisites (host): Rust nightly toolchain (see `rust-toolchain.toml`), `x86_64-unknown-none` target, `x86_64-unknown-linux-musl` (and `x86_64-unknown-linux-gnu` for the dynamic-link test binaries), `qemu-system-x86_64`, `xorriso`, `git`, and a static `busybox` at `/usr/bin/busybox` (plus the host dynamic utilities used by the test). `xtask` fetches Limine binaries automatically.
+Prerequisites (host): Rust nightly toolchain (see `rust-toolchain.toml`), `x86_64-unknown-none`, `aarch64-unknown-none` and `riscv64gc-unknown-none-elf` targets, `x86_64-unknown-linux-musl` (and `x86_64-unknown-linux-gnu` for the dynamic-link test binaries), `qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-system-riscv64`, `xorriso`, `git`, and a static `busybox` at `/usr/bin/busybox` (plus the host dynamic utilities used by the test). `xtask` fetches Limine binaries automatically. aarch64 needs AAVMF (`/usr/share/AAVMF/AAVMF_CODE.fd`) and riscv64 needs the QEMU RISC-V EDK2 firmware (`/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd`).
 
 ```sh
 # build a bootable ISO
@@ -60,14 +63,20 @@ cargo xtask run
 # boot test (BIOS + UEFI) — builds images, drives the console, checks disks, reports boot time
 cargo xtask test
 
-# aarch64 MVP: build / boot / smoke test (Limine UEFI on QEMU virt)
+# aarch64: build / boot / smoke test (Limine UEFI on QEMU virt, 4 CPUs)
 cargo xtask run --aarch64
 cargo xtask test --aarch64
+
+# riscv64: build / boot / smoke test (Limine UEFI on QEMU virt)
+cargo xtask run --riscv64
+cargo xtask test --riscv64
 
 # options
 cargo xtask build --release
 cargo xtask test --uefi
 cargo xtask test --release
+cargo xtask test --release --aarch64
+cargo xtask test --release --riscv64
 ```
 
 On Windows, the repo is typically built/tested via WSL (the commands above run the Linux toolchain/QEMU).
@@ -75,7 +84,7 @@ On Windows, the repo is typically built/tested via WSL (the commands above run t
 ## Roadmap (high level)
 
 - M0 boot, M1 interrupts/paging, M2 scheduler, M3 usermode/syscalls/ELF, M4 busybox sh + VFS, M5 signals/tty/ld.so, M6 tmpfs/procfs/mounts, M7 SMP+ACPI, M8 demand paging/CoW, M9 storage (ext2/3/4/FAT32, virtio-blk/AHCI/NVMe), M10 networking (sockets/smoltcp/netlink) — **in progress/done incrementally**.
-- Next up: close remaining networking gaps, then framebuffer console/GUI, then aarch64 + riscv64 bring-up.
+- Next up: aarch64 device/userland parity and boot-time work, then riscv64 userland.
 
 ## License
 

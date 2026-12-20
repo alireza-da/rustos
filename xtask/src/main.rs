@@ -7,7 +7,6 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-const TARGET: &str = "x86_64-unknown-none";
 /// Target for user programs: ordinary static Linux binaries.
 const USER_TARGET: &str = "x86_64-unknown-linux-musl";
 /// The same programs dynamically linked against the host's glibc, as most distro binaries are.
@@ -119,6 +118,8 @@ fn try_main() -> Result {
             let iso = build(release, arch)?;
             if matches!(arch, Arch::Aarch64) {
                 boot_smoke_aarch64(&iso)
+            } else if matches!(arch, Arch::Riscv64) {
+                boot_smoke_riscv64(&iso)
             } else {
                 host_servers()?;
                 boot_test(&iso)
@@ -128,6 +129,39 @@ fn try_main() -> Result {
             "usage: cargo xtask <build|run|test> [--release] [--uefi] [--aarch64|--riscv64]".into(),
         ),
     }
+}
+
+/// Packs one file into a cpio "newc" archive with mode 0755, as `/init`.
+fn newc_initramfs(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut entry = |name: &[u8], mode: u32, body: &[u8], ino: u32| {
+        let mut h = Vec::from(*b"070701");
+        for f in [
+            ino,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            body.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            name.len() as u32,
+            0,
+        ] {
+            h.extend_from_slice(format!("{f:08x}").as_bytes());
+        }
+        out.extend(h);
+        out.extend_from_slice(name);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend_from_slice(body);
+        out.resize(out.len().next_multiple_of(4), 0);
+    };
+    entry(b"init\0", 0o100_755, data, 1);
+    entry(b"TRAILER!!!\0", 0, &[], 0);
+    out
 }
 
 fn sh(cmd: &mut Command) -> Result {
@@ -171,6 +205,17 @@ fn build(release: bool, arch: Arch) -> Result<PathBuf> {
             GLIBC_TARGET,
         ]))?;
     }
+    if matches!(arch, Arch::Aarch64) {
+        sh(Command::new(&cargo_bin).current_dir(root).args([
+            "build",
+            "-q",
+            "-p",
+            "init-aarch64",
+            "--release",
+            "--target",
+            arch.target(),
+        ]))?;
+    }
 
     // Directory name carries the tag, so bumping LIMINE_TAG refetches.
     let limine = target.join(format!("limine-{LIMINE_TAG}"));
@@ -198,7 +243,12 @@ fn build(release: bool, arch: Arch) -> Result<PathBuf> {
     fs::create_dir_all(&boot)?;
     fs::create_dir_all(&efi)?;
     fs::copy(&kernel, iso_root.join("boot/kernel"))?;
-    fs::copy(root.join("xtask/limine.conf"), boot.join("limine.conf"))?;
+    let conf = match arch {
+        Arch::Aarch64 => "xtask/limine-aarch64.conf",
+        Arch::Riscv64 => "xtask/limine-riscv64.conf",
+        _ => "xtask/limine.conf",
+    };
+    fs::copy(root.join(conf), boot.join("limine.conf"))?;
     for f in [
         "limine-bios.sys",
         "limine-bios-cd.bin",
@@ -244,6 +294,11 @@ fn build(release: bool, arch: Arch) -> Result<PathBuf> {
             root_tree(&target.join("rootdir"), root, &hello, &glibc_hello)?;
         }
         Arch::Aarch64 => {
+            let init = target.join(arch.target()).join("release/init-aarch64");
+            fs::write(
+                iso_root.join("boot/initramfs.cpio"),
+                newc_initramfs(&fs::read(&init)?),
+            )?;
             // UEFI-only ISO for QEMU virt.
             sh(Command::new("xorriso")
                 .args(["-as", "mkisofs", "-quiet", "-R", "-r", "-J"])
@@ -556,6 +611,8 @@ fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
                 "virt",
                 "-cpu",
                 "cortex-a57",
+                "-smp",
+                "4",
                 "-m",
                 "512M",
                 "-nographic",
@@ -577,7 +634,7 @@ fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
             let mut q = Command::new("qemu-system-riscv64");
             q.args([
                 "-M",
-                "virt",
+                "virt,acpi=off",
                 "-cpu",
                 "rv64",
                 "-m",
@@ -588,15 +645,22 @@ fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
                 "-no-reboot",
             ]);
             q.args(["-accel", "tcg"]);
-            let fw = if Path::new("/usr/share/riscv64-linux-.../QEMU_EFI.fd").exists() {
-                "/usr/share/riscv64-linux-.../QEMU_EFI.fd"
+            if Path::new("/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd").exists() {
+                let code = "/usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd";
+                let vars = iso.with_file_name("riscv64-vars.fd");
+                let _ = fs::copy("/usr/share/qemu-efi-riscv64/RISCV_VIRT_VARS.fd", &vars);
+                q.args([
+                    "-drive",
+                    &format!("if=pflash,format=raw,unit=0,file={code},readonly=on"),
+                    "-drive",
+                    &format!("if=pflash,format=raw,unit=1,file={}", vars.display()),
+                ]);
             } else if Path::new("/usr/share/qemu-efi-riscv64/QEMU_EFI.fd").exists() {
-                "/usr/share/qemu-efi-riscv64/QEMU_EFI.fd"
-            } else {
-                "/usr/share/riscv64-open-sbi/fw_jump.bin"
-            };
-            q.args(["-bios", fw]);
-            q.arg("-cdrom").arg(iso).args(["-boot", "d"]);
+                q.args(["-bios", "/usr/share/qemu-efi-riscv64/QEMU_EFI.fd"]);
+            }
+            q.arg("-drive")
+                .arg(format!("file={},format=raw,if=none,id=cd0", iso.display()))
+                .args(["-device", "virtio-blk-pci,drive=cd0"]);
             q
         }
     }
@@ -695,8 +759,9 @@ fn dns_reply(q: &[u8]) -> Option<Vec<u8>> {
     Some(r)
 }
 
-/// Boots the aarch64 ISO and checks that the kernel reaches init without a sync exception.
+/// Boots the aarch64 ISO and checks that the kernel and aarch64 userland selftest pass.
 fn boot_smoke_aarch64(iso: &Path) -> Result {
+    let start = Instant::now();
     let mut child = qemu(iso, false, Arch::Aarch64)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -711,28 +776,86 @@ fn boot_smoke_aarch64(iso: &Path) -> Result {
             }
         }
     });
-    let start = Instant::now();
     let mut ok = false;
     while let Ok(line) = rx.recv_timeout(BOOT_TIMEOUT.saturating_sub(start.elapsed())) {
         let line = strip_ansi(&line);
         if !line.trim().is_empty() {
             println!("  {}", line.trim());
         }
-        if line.contains("kernel: init done") {
+        if line.contains("aarch64: user ok") {
             ok = true;
             break;
         }
-        if line.contains("aarch64 sync exception") || line.contains("kernel panic") {
+        if line.contains("user: FAIL")
+            || line.contains("aarch64 sync exception")
+            || line.contains("kernel panic")
+        {
+            while let Ok(rest) = rx.recv_timeout(Duration::from_millis(200)) {
+                println!("  {}", strip_ansi(&rest).trim());
+            }
+            break;
+        }
+    }
+    let mut off = false;
+    while ok && !off && start.elapsed() < BOOT_TIMEOUT {
+        off = child.try_wait()?.is_some();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if ok && off {
+        println!("aarch64: boot ok");
+        Ok(())
+    } else if ok {
+        Err("aarch64: QEMU still running after power down".into())
+    } else {
+        Err("aarch64: userland selftest did not pass".into())
+    }
+}
+
+/// Boots the riscv64 ISO under UEFI and checks that the kernel reaches the end of init.
+fn boot_smoke_riscv64(iso: &Path) -> Result {
+    let start = Instant::now();
+    let mut child = qemu(iso, false, Arch::Riscv64)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut ok = false;
+    let mut failed = false;
+    while let Ok(line) = rx.recv_timeout(BOOT_TIMEOUT.saturating_sub(start.elapsed())) {
+        let line = strip_ansi(&line);
+        if !line.trim().is_empty() {
+            println!("  {}", line.trim());
+        }
+        if line.contains("riscv64: kernel boot ok") || line.contains("kernel: init done") {
+            ok = true;
+            break;
+        }
+        if line.contains("kernel panic") || line.contains("!! riscv trap") {
+            failed = true;
+            while let Ok(rest) = rx.recv_timeout(Duration::from_millis(200)) {
+                println!("  {}", strip_ansi(&rest).trim());
+            }
             break;
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    if ok {
-        println!("aarch64: boot ok");
+    if ok && !failed {
+        println!("riscv64: boot ok");
         Ok(())
     } else {
-        Err("aarch64: kernel did not reach init done".into())
+        Err("riscv64: kernel did not reach init done".into())
     }
 }
 

@@ -28,21 +28,29 @@ const GLOBAL: u64 = 1 << 5;
 const ACCESSED: u64 = 1 << 6;
 const DIRTY: u64 = 1 << 7;
 const RSRV: u64 = 1 << 8;
-const NX: u64 = 1 << 63;
 
 static KERNEL_ROOT: LazyLock<u64> = LazyLock::new(|| {
     let v: u64;
     unsafe {
         core::arch::asm!("csrr {}, satp", out(reg) v, options(nomem, nostack, preserves_flags))
     };
-    // Sv39 mode = 8 << 60, PPN in lower 44 bits.
-    v & 0x0000_ffff_ffff_ffff
+    // Sv39 mode = 8 << 60, PPN in bits 43..0; return the physical root address.
+    ((v & 0x0000_0fff_ffff_ffff) << 12) as u64
 });
 
 static MAPPER: LazyLock<IrqMutex<()>> = LazyLock::new(|| IrqMutex::new(()));
 
+/// Physical address encoded in a PTE's PPN field (bits 53..10).
+fn pte_to_phys(pte: u64) -> u64 {
+    ((pte >> 10) & 0x0000_3fff_ffff_ffff) << 12
+}
+
+fn phys_to_pte(phys: u64, flags: u64) -> u64 {
+    ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 10 | flags
+}
+
 fn table_virt(pa: u64) -> *mut u64 {
-    mm::phys_to_virt(pa & 0x0000_ffff_ffff_ffff) as *mut u64
+    mm::phys_to_virt(pa) as *mut u64
 }
 
 unsafe fn zero_table(pa: u64) {
@@ -62,23 +70,22 @@ fn idx(virt: usize, lvl: usize) -> usize {
 
 fn walk(root: u64, virt: usize, create: bool) -> Option<*mut u64> {
     let mut table = root;
-    for lvl in 0..3 {
+    for lvl in 0..2 {
         let entry = unsafe { &mut *table_virt(table).add(idx(virt, lvl)) };
-        let val = *entry;
+        let mut val = *entry;
         if val & VALID == 0 {
             if !create {
                 return None;
             }
             let frame = mm::alloc_frame()?;
             unsafe { zero_table(frame) };
-            *entry = (frame & 0x0000_ffff_ffff_ffff) | PAGE_TABLE | VALID;
-            table = frame;
-        } else if lvl < 2 && (val & PAGE_PAGE) != 0 {
+            val = phys_to_pte(frame, PAGE_TABLE | VALID);
+            *entry = val;
+        } else if val & (READ | WRITE | EXEC) != 0 {
             // A leaf page cannot be descended into at L2/L1.
             return None;
-        } else {
-            table = val & 0x0000_ffff_ffff_ffff;
         }
+        table = pte_to_phys(val);
     }
     Some(unsafe { table_virt(table).add(idx(virt, 2)) })
 }
@@ -92,7 +99,7 @@ pub fn init() {
         if *entry & VALID == 0 {
             let frame = mm::alloc_frame().expect("out of memory");
             unsafe { zero_table(frame) };
-            *entry = (frame & 0x0000_ffff_ffff_ffff) | PAGE_TABLE | VALID;
+            *entry = phys_to_pte(frame, PAGE_TABLE | VALID);
         }
     }
 }
@@ -100,8 +107,9 @@ pub fn init() {
 pub fn map(virt: usize, phys: u64, flags: u64) -> Result<(), &'static str> {
     let _g = MAPPER.lock();
     let pte = walk(*KERNEL_ROOT, virt, true).ok_or("page mapping failed")?;
+    let flags = flags | VALID | PAGE_PAGE | ACCESSED | if flags & WRITE != 0 { DIRTY } else { 0 };
     unsafe {
-        *pte = (phys & 0x0000_ffff_ffff_ffff) | flags | VALID | PAGE_PAGE;
+        *pte = phys_to_pte(phys, flags);
     }
     unsafe { core::arch::asm!("sfence.vma", options(nostack)) };
     Ok(())
@@ -112,7 +120,7 @@ pub fn map_page(virt: usize, phys: u64) -> Result<(), &'static str> {
 }
 
 pub fn map_mmio(virt: usize, phys: u64) -> Result<(), &'static str> {
-    map(virt, phys, READ | WRITE | ACCESSED | NX)
+    map(virt, phys, READ | WRITE | ACCESSED)
 }
 
 pub fn set_page(_root: u64, _virt: usize, _phys: u64, _prot: Prot) -> Result<(), &'static str> {

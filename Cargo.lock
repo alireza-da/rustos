@@ -99,6 +99,10 @@ name = "hello"
 version = "0.1.0"
 
 [[package]]
+name = "init-aarch64"
+version = "0.1.0"
+
+[[package]]
 name = "kernel"
 version = "0.1.0"
 dependencies = [

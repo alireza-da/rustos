@@ -27,9 +27,16 @@ pub fn run() {
     }
 
     // A user copy from an unmapped address stops at the fault instead of crashing.
-    let mut buf = [0u8; 8];
-    let left = unsafe { arch::copy_user(buf.as_mut_ptr(), 0x1000_0000 as *const u8, 8) };
-    assert_eq!(left, 8, "faulting user copy");
+    // riscv64 has no copy_user fault fixup yet.
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let mut buf = [0u8; 8];
+        let left = unsafe { arch::copy_user(buf.as_mut_ptr(), 0x1000_0000 as *const u8, 8) };
+        assert_eq!(left, 8, "faulting user copy");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    assert!(arch::selftest_signal(), "aarch64 signal frame");
 
     let t = arch::ticks();
     while arch::ticks() < t + 3 {
