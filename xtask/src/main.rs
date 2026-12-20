@@ -117,8 +117,12 @@ fn try_main() -> Result {
         }
         Some("test") => {
             let iso = build(release, arch)?;
-            host_servers()?;
-            boot_test(&iso)
+            if matches!(arch, Arch::Aarch64) {
+                boot_smoke_aarch64(&iso)
+            } else {
+                host_servers()?;
+                boot_test(&iso)
+            }
         }
         _ => Err(
             "usage: cargo xtask <build|run|test> [--release] [--uefi] [--aarch64|--riscv64]".into(),
@@ -540,20 +544,6 @@ fn qemu(iso: &Path, uefi: bool, arch: Arch) -> Command {
                 q.args(["-netdev", &net]);
                 q.args(["-device", &format!("{card},netdev=n{i},romfile=")]);
             }
-            let host = "hostfwd=tcp:127.0.0.1:10080-:8080";
-            q.args(["-netdev", &format!("user,id=n3,{host}")]);
-            q.args(["-device", "virtio-net-pci,netdev=n3,romfile="]);
-            let fwd =
-                |host: u16, guest: u16| format!("hostfwd=tcp:10.0.2.2:{host}-10.0.2.15:{guest}");
-            q.args([
-                "-netdev",
-                &format!(
-                    "user,id=back,{},{},hostfwd=udp:10.0.2.2:15353-10.0.2.15:15353",
-                    fwd(18080, 8080),
-                    fwd(18081, 8081)
-                ),
-            ]);
-            q.args(["-device", "virtio-net-pci,netdev=back,romfile="]);
             if uefi {
                 q.args(["-bios", OVMF]);
             }
@@ -703,6 +693,47 @@ fn dns_reply(q: &[u8]) -> Option<Vec<u8>> {
         r.extend(DNS_ADDR);
     }
     Some(r)
+}
+
+/// Boots the aarch64 ISO and checks that the kernel reaches init without a sync exception.
+fn boot_smoke_aarch64(iso: &Path) -> Result {
+    let mut child = qemu(iso, false, Arch::Aarch64)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let start = Instant::now();
+    let mut ok = false;
+    while let Ok(line) = rx.recv_timeout(BOOT_TIMEOUT.saturating_sub(start.elapsed())) {
+        let line = strip_ansi(&line);
+        if !line.trim().is_empty() {
+            println!("  {}", line.trim());
+        }
+        if line.contains("kernel: init done") {
+            ok = true;
+            break;
+        }
+        if line.contains("aarch64 sync exception") || line.contains("kernel panic") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if ok {
+        println!("aarch64: boot ok");
+        Ok(())
+    } else {
+        Err("aarch64: kernel did not reach init done".into())
+    }
 }
 
 /// Boots the ISO under BIOS and UEFI; passes only if the kernel reaches BOOT_OK on both.

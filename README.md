@@ -4,7 +4,7 @@ A small, open-source operating system written in Rust.
 
 rustos is aiming for Linux ABI compatibility (run unmodified Linux binaries such as busybox/musl), a monolithic kernel, and fast boot. The kernel boots with [Limine](https://github.com/limine-bootloader/limine) (UEFI + BIOS) and is developed QEMU-first.
 
-> Status: early/active development (x86_64 first). Interfaces and internals change frequently.
+> Status: early/active development; x86_64 is the primary target and aarch64 has an MVP UEFI boot path. Interfaces and internals change frequently.
 
 ## Goals
 
@@ -32,6 +32,11 @@ rustos is aiming for Linux ABI compatibility (run unmodified Linux binaries such
 - Netlink multicast groups > 32 are supported via `NETLINK_ADD/DROP_MEMBERSHIP`.
 - `/proc/net/ipv6_route` is provided (so `busybox route -A inet6` can read it).
 
+## Known limitations
+
+- **aarch64:** Limine UEFI boot, paging, exceptions, kernel threads and scheduler context switching are working in the MVP smoke test. GIC/timer interrupt-driven scheduling, userland/initramfs, SMP and device parity are still in progress.
+- **riscv64:** scaffolding only; boot has not been completed yet.
+
 ## Repository layout
 
 - `kernel/` — kernel (`no_std`, x86_64 bare-metal target). Arch-specific code lives under `kernel/src/arch/`.
@@ -54,6 +59,10 @@ cargo xtask run
 
 # boot test (BIOS + UEFI) — builds images, drives the console, checks disks, reports boot time
 cargo xtask test
+
+# aarch64 MVP: build / boot / smoke test (Limine UEFI on QEMU virt)
+cargo xtask run --aarch64
+cargo xtask test --aarch64
 
 # options
 cargo xtask build --release
