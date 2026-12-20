@@ -112,6 +112,9 @@ fn try_main() -> Result {
         Some("build") => build(release, arch, direct).map(drop),
         Some("run") => {
             let image = build(release, arch, direct)?;
+            if direct {
+                blank_disks(image.parent().unwrap())?;
+            }
             if matches!(arch, Arch::X86_64) {
                 fresh_disks(&image)?;
                 host_servers()?;
@@ -125,6 +128,9 @@ fn try_main() -> Result {
         }
         Some("test") => {
             let image = build(release, arch, direct)?;
+            if direct {
+                blank_disks(image.parent().unwrap())?;
+            }
             if matches!(arch, Arch::Aarch64) {
                 boot_smoke_aarch64(&image, direct)
             } else if matches!(arch, Arch::Riscv64) {
@@ -387,6 +393,23 @@ fn fresh_disks(iso: &Path) -> Result {
     ext4_disk(&target.join("ext4.img"), &target.join("rootdir/bin/hello"))
 }
 
+/// Blank block-device images next to the direct-boot stub so QEMU can attach
+/// PCI disks (device parity with the Limine UEFI path). Filesystems can be
+/// populated later; the devices themselves are what direct boot was missing.
+fn blank_disks(dir: &Path) -> Result {
+    for (name, mb) in [
+        ("disk.img", DISK_MB),
+        ("data.img", DISK_MB),
+        ("fat.img", FAT_MB),
+        ("ext4.img", 32),
+    ] {
+        let path = dir.join(name);
+        let _ = fs::remove_file(&path);
+        fs::File::create(&path)?.set_len(mb << 20)?;
+    }
+    Ok(())
+}
+
 /// Root filesystem tree: /sbin/init (the test script), busybox with a symlink per applet
 /// in /bin, the hello test program (static, and dynamic as hello-glibc), and the DYNAMIC
 /// programs, with the libraries `ldd` lists for the dynamic ones at the same paths.
@@ -626,6 +649,38 @@ fn qemu_direct(elf: &Path) -> Command {
         "loader,file={},addr=0x41000000,force-raw=on",
         initramfs.display()
     ));
+    // Device parity with the Limine UEFI path: PCI disks and NICs.
+    for (i, name) in ["disk.img", "data.img"].iter().enumerate() {
+        let disk = dir.join(name);
+        q.arg("-drive").arg(format!(
+            "file={},if=none,format=raw,id=vd{i}",
+            disk.display()
+        ));
+        q.args(["-device", &format!("virtio-blk-pci,drive=vd{i}")]);
+    }
+    let disk = |name: &str, id: &str| {
+        let file = dir.join(name);
+        format!("file={},if=none,format=raw,id={id}", file.display())
+    };
+    q.args([
+        "-device",
+        "ahci,id=ahci0",
+        "-drive",
+        &disk("fat.img", "fatdisk"),
+    ]);
+    q.args(["-device", "ide-hd,drive=fatdisk,bus=ahci0.0"]);
+    q.args([
+        "-drive",
+        &disk("ext4.img", "nvmedisk"),
+        "-device",
+        "nvme,serial=rustos,drive=nvmedisk",
+    ]);
+    for (i, card) in ["virtio-net-pci", "e1000", "e1000e"].iter().enumerate() {
+        let n = i + 2;
+        let net = format!("user,id=n{i},net=10.0.{n}.0/24,ipv6-net=fd00:{n}::/64");
+        q.args(["-netdev", &net]);
+        q.args(["-device", &format!("{card},netdev=n{i},romfile=")]);
+    }
     q.arg("-kernel").arg(elf);
     q
 }

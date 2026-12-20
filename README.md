@@ -58,7 +58,7 @@ Rust-for-Linux is a kernel project rather than a standalone Linux-ABI OS, so it 
 
 - **aarch64 boot time (QEMU TCG, no KVM):** the Limine UEFI path spends about 7 s in AAVMF/QEMU_EFI firmware. The `--direct` path bypasses UEFI and Limine with a small boot stub (QEMU loads the kernel ELF and initramfs next to it; the stub parses the DTB for memory/CPUs and starts 4 CPUs via PSCI) and measures about 0.35 s release. The Limine path remains the full-featured UEFI path.
 - **aarch64 KVM:** `xtask` selects KVM on an aarch64 host when `/dev/kvm` is available, but this path has not been exercised on real ARM64 hardware in this workspace.
-- **aarch64 device/userland parity:** x86_64 remains the reference target for full device and userspace coverage.
+- **aarch64 device/userland parity:** x86_64 remains the reference target for full device and userspace coverage. The aarch64 `--direct` path now attaches the same PCI disks (`disk.img`, `data.img`, `fat.img`, `ext4.img`) and NICs (virtio-net, e1000, e1000e) as the UEFI path.
 - **riscv64:** boots to `kernel: init done` only; userland, copy-on-write/fork and the full page-fault/copy-user path are not implemented.
 
 Networking notes:
