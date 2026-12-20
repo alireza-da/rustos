@@ -390,11 +390,44 @@ impl Default for FpuState {
 }
 pub fn save_fpu(_state: &mut FpuState) {}
 pub fn restore_fpu(_state: &FpuState) {}
-pub unsafe fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize {
+#[unsafe(naked)]
+pub unsafe extern "C" fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize {
     unsafe {
-        core::ptr::copy_nonoverlapping(src, dst, len);
+        core::arch::naked_asm!(
+            // a0 = dst, a1 = src, a2 = len, a3 = remaining
+            "mv a3, a2",
+            ".globl rustos_copy_user_fault",
+            "rustos_copy_user_fault:",
+            "1:",
+            "beqz a3, 3f",
+            "lb t0, 0(a1)", // may fault: load from user
+            "sb t0, 0(a0)", // may fault: store to user
+            "addi a0, a0, 1",
+            "addi a1, a1, 1",
+            "addi a3, a3, -1",
+            "j 1b",
+            "3:",
+            "mv a0, zero", // success: 0 bytes remaining
+            "ret",
+            ".globl rustos_copy_user_fixup",
+            "rustos_copy_user_fixup:",
+            "mv a0, a3", // fault: remaining bytes not copied
+            "ret",
+        )
     }
-    0
+}
+
+unsafe extern "C" {
+    static rustos_copy_user_fault: u8;
+    static rustos_copy_user_fixup: u8;
+}
+
+/// Where a kernel page fault at `sepc` resumes, if it happened inside `copy_user`
+/// touching user memory. Returns the fixup address, or `None` for real faults.
+fn user_copy_fixup(sepc: u64) -> Option<u64> {
+    let start = &raw const rustos_copy_user_fault as u64;
+    let end = &raw const rustos_copy_user_fixup as u64;
+    (sepc >= start && sepc < end).then_some(end)
 }
 
 /// Temporary compile shim for riscv64 MVP.

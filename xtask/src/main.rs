@@ -1,6 +1,7 @@
 //! Host build tool: `cargo xtask <build|run|test> [--release] [--uefi]`.
 
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -108,12 +109,13 @@ fn try_main() -> Result {
     if direct && !matches!(arch, Arch::Aarch64) {
         return Err("--direct requires --aarch64".into());
     }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     match args.first().map(String::as_str) {
         Some("build") => build(release, arch, direct).map(drop),
         Some("run") => {
             let image = build(release, arch, direct)?;
             if direct {
-                blank_disks(image.parent().unwrap())?;
+                populate_disks(image.parent().unwrap(), root)?;
             }
             if matches!(arch, Arch::X86_64) {
                 fresh_disks(&image)?;
@@ -129,7 +131,7 @@ fn try_main() -> Result {
         Some("test") => {
             let image = build(release, arch, direct)?;
             if direct {
-                blank_disks(image.parent().unwrap())?;
+                populate_disks(image.parent().unwrap(), root)?;
             }
             if matches!(arch, Arch::Aarch64) {
                 boot_smoke_aarch64(&image, direct)
@@ -393,20 +395,36 @@ fn fresh_disks(iso: &Path) -> Result {
     ext4_disk(&target.join("ext4.img"), &target.join("rootdir/bin/hello"))
 }
 
-/// Blank block-device images next to the direct-boot stub so QEMU can attach
-/// PCI disks (device parity with the Limine UEFI path). Filesystems can be
-/// populated later; the devices themselves are what direct boot was missing.
-fn blank_disks(dir: &Path) -> Result {
-    for (name, mb) in [
-        ("disk.img", DISK_MB),
-        ("data.img", DISK_MB),
-        ("fat.img", FAT_MB),
-        ("ext4.img", 32),
-    ] {
-        let path = dir.join(name);
-        let _ = fs::remove_file(&path);
-        fs::File::create(&path)?.set_len(mb << 20)?;
+/// Populate direct-boot disk images with real filesystems, matching what
+/// `fresh_disks` creates for the Limine UEFI path. Direct boot gets the same
+/// attached devices: ext2 root and data disks, a FAT32 disk, and an ext4 disk,
+/// all holding files the kernel can mount and read.
+fn populate_disks(dir: &Path, root: &Path) -> Result {
+    // Minimal root tree: busybox + init script, like the x86_64 root disk but
+    // without the x86-only hello/glibc binaries.
+    let rootdir = dir.join("direct-root");
+    let _ = fs::remove_dir_all(&rootdir);
+    fs::create_dir_all(rootdir.join("bin"))?;
+    fs::create_dir_all(rootdir.join("sbin"))?;
+    fs::copy(BUSYBOX, rootdir.join("bin/busybox"))
+        .map_err(|e| format!("{BUSYBOX}: {e} (install the busybox-static package)"))?;
+    fs::set_permissions(
+        rootdir.join("bin/busybox"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    fs::copy(root.join("rootfs/init"), rootdir.join("sbin/init"))?;
+    fs::set_permissions(rootdir.join("sbin/init"), fs::Permissions::from_mode(0o755))?;
+    let list = Command::new(BUSYBOX).arg("--list").output()?;
+    for applet in String::from_utf8(list.stdout)?.lines() {
+        if applet != "busybox" {
+            let _ = symlink("busybox", rootdir.join("bin").join(applet));
+        }
     }
+
+    root_disk(&dir.join("disk.img"), &rootdir)?;
+    data_disk(&dir.join("data.img"), &dir.join("direct-data"))?;
+    fat_disk(&dir.join("fat.img"))?;
+    ext4_disk(&dir.join("ext4.img"), Path::new(BUSYBOX))?;
     Ok(())
 }
 

@@ -186,6 +186,18 @@ pub extern "C" fn riscv_trap_handler(tf: &mut TrapFrame) -> TrapAction {
             TrapAction::ReturnToUser
         }
         _ => {
+            // Page faults from kernel mode at user addresses may come from copy_user:
+            // resume at the fixup label instead of halting the kernel.
+            let code = tf.scause & 0xfff;
+            let from_user = tf.sstatus & (1 << 8) == 0; // SPP bit: 0 = previous mode user
+            if !from_user
+                && (code == 13 || code == 15)
+                && tf.stval < super::USER_END as u64
+                && let Some(fixup) = super::user_copy_fixup(tf.sepc)
+            {
+                tf.sepc = fixup;
+                return TrapAction::ReturnToUser;
+            }
             trap_dump(tf);
             TrapAction::Halt
         }
