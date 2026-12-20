@@ -30,6 +30,29 @@ fn uart() -> usize {
 }
 
 pub fn early_init() {
+    // Limine enters with the boot stack in SP_EL0, but exceptions and interrupts run on
+    // SP_EL1. Copy the current stack pointer into SP_EL1 now and stay on it at EL1.
+    unsafe {
+        asm!(
+            "mov x9, sp",
+            "msr spsel, #1",
+            "mov sp, x9",
+            out("x9") _,
+            options(nostack)
+        );
+    }
+    // The compiler may use SIMD/FP registers for bulk copies and zeroing; allow EL1/EL0
+    // access to the FP/SIMD unit.
+    unsafe {
+        asm!(
+            "mrs {0}, cpacr_el1",
+            "orr {0}, {0}, #(3 << 20)",
+            "msr cpacr_el1, {0}",
+            "isb",
+            out(reg) _,
+            options(nostack)
+        );
+    }
     // Map the UART first so we can debug paging issues.
     if paging::map_mmio(UART_VIRT, UART_PHYS).is_ok() {
         UART_BASE.store(UART_VIRT, Ordering::Relaxed);
@@ -39,25 +62,10 @@ pub fn early_init() {
 }
 pub fn init() {
     paging::init();
-    // Debug: paging::init() completed
-    {
-        super::putc(b'P');
-        super::putc(b'1');
-        super::putc(b'\n');
-    }
     // Temporarily disable GIC init to isolate the fault
     // gic::init();
-    super::putc(b'G');
-    super::putc(b'1');
-    super::putc(b'\n');
     // Unmask IRQs (clear DAIF.I bit 2) so the timer can deliver.
     unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
-    // Debug: IRQs enabled
-    {
-        super::putc(b'I');
-        super::putc(b'1');
-        super::putc(b'\n');
-    }
 }
 pub fn start_cpus(_entry: fn() -> !) {}
 pub fn cpu_count() -> usize {
@@ -113,15 +121,23 @@ pub fn random_u64() -> u64 {
 #[unsafe(naked)]
 pub unsafe extern "C" fn switch_context(old: *mut usize, new: usize) {
     core::arch::naked_asm!(
+        "sub sp, sp, #96",
+        "stp x19, x20, [sp, #0]",
+        "stp x21, x22, [sp, #16]",
+        "stp x23, x24, [sp, #32]",
+        "stp x25, x26, [sp, #48]",
+        "stp x27, x28, [sp, #64]",
+        "stp x29, x30, [sp, #80]",
         "mov x9, sp",
         "str x9, [x0]",
         "mov sp, x1",
-        "ldp x19, x20, [x1], #16",
-        "ldp x21, x22, [x1], #16",
-        "ldp x23, x24, [x1], #16",
-        "ldp x25, x26, [x1], #16",
-        "ldp x27, x28, [x1], #16",
-        "ldp x29, x30, [x1], #16",
+        "ldp x19, x20, [sp, #0]",
+        "ldp x21, x22, [sp, #16]",
+        "ldp x23, x24, [sp, #32]",
+        "ldp x25, x26, [sp, #48]",
+        "ldp x27, x28, [sp, #64]",
+        "ldp x29, x30, [sp, #80]",
+        "add sp, sp, #96",
         "ret",
     )
 }
@@ -130,33 +146,17 @@ pub unsafe extern "C" fn switch_context(old: *mut usize, new: usize) {
 /// with `arg` in x19 (the trampoline moves it to x0, the first argument register).
 /// Returns the initial stack pointer (16-byte aligned).
 pub fn init_thread_stack(top: usize, arg: usize) -> usize {
-    putc(b'I');
-    putc(b'T');
-    putc(b'1');
-    putc(b'\n');
     let top = top & !0xF;
     const N: usize = 12;
     let frame = (top - N * 8) as *mut [u64; N];
     let trampoline = thread_trampoline as *const () as usize as u64;
-    putc(b'I');
-    putc(b'T');
-    putc(b'2');
-    putc(b'\n');
     unsafe {
         let mut f = [0u64; N];
         f[0] = arg as u64;
         f[10] = top as u64;
         f[11] = trampoline;
-        putc(b'I');
-        putc(b'T');
-        putc(b'3');
-        putc(b'\n');
         frame.write(f);
     }
-    putc(b'I');
-    putc(b'T');
-    putc(b'4');
-    putc(b'\n');
     frame as usize
 }
 

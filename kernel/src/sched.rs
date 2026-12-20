@@ -129,27 +129,10 @@ pub fn alloc_id() -> u64 {
 
 /// Kernel thread running `f`.
 pub fn spawn(f: impl FnOnce() + Send + 'static) {
-    arch::putc(b'S');
-    arch::putc(b'P');
-    arch::putc(b'A');
-    arch::putc(b'W');
-    arch::putc(b'\n');
     let arg = Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce() + Send>));
-    arch::putc(b'S');
-    arch::putc(b'1');
-    arch::putc(b'\n');
     let mut t = new_thread(alloc_id(), Box::default());
-    arch::putc(b'S');
-    arch::putc(b'2');
-    arch::putc(b'\n');
     t.rsp = arch::init_thread_stack(t.kstack_top, arg as usize);
-    arch::putc(b'S');
-    arch::putc(b'3');
-    arch::putc(b'\n');
     SCHED.lock().ready.push_back(t);
-    arch::putc(b'S');
-    arch::putc(b'4');
-    arch::putc(b'\n');
 }
 
 /// User thread `task` of `process` in address space `mm`, starting in user mode with
@@ -349,18 +332,9 @@ pub fn tick() {
 /// Entry point of every new kernel thread; `switch_context` returns into it via the arch
 /// trampoline.
 pub(crate) extern "C" fn thread_start(arg: usize) -> ! {
-    arch::putc(b'T');
-    arch::putc(b'1');
-    arch::putc(b'\n');
-    arch::putc(b'T');
-    arch::putc(b'2');
-    arch::putc(b'\n');
     finish_switch();
     arch::irq_restore(true);
     let f = unsafe { Box::from_raw(arg as *mut Box<dyn FnOnce() + Send>) };
-    arch::putc(b'T');
-    arch::putc(b'3');
-    arch::putc(b'\n');
     f();
     exit()
 }
