@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="240" viewBox="0 0 900 240" role="img" aria-label="aarch64 UEFI boot breakdown">
+  <rect width="900" height="240" fill="#ffffff"/>
+  <defs>
+    <clipPath id="bar">
+      <rect x="40" y="96" width="820" height="36" rx="6"/>
+    </clipPath>
+  </defs>
+  <g font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
+    <text x="40" y="44" font-size="24" font-weight="700" fill="#0f172a">aarch64 UEFI boot breakdown</text>
+    <text x="40" y="68" font-size="14" fill="#64748b">Release boot log: 7.46 s total to kernel init</text>
+
+    <g clip-path="url(#bar)">
+      <rect x="40" y="96" width="759" height="36" fill="#64748b"/>
+      <rect x="799" y="96" width="59" height="36" fill="#0ea5e9"/>
+      <rect x="858" y="96" width="2" height="36" fill="#14b8a6"/>
+    </g>
+
+    <g font-size="14" fill="#334155">
+      <rect x="40" y="160" width="12" height="12" fill="#64748b"/>
+      <text x="60" y="171">Firmware 6.91 s (92.6%)</text>
+
+      <rect x="255" y="160" width="12" height="12" fill="#0ea5e9"/>
+      <text x="275" y="171">Limine 0.54 s (7.2%)</text>
+
+      <rect x="455" y="160" width="12" height="12" fill="#14b8a6"/>
+      <text x="475" y="171">Kernel 0.017 s (0.2%)</text>
+    </g>
+
+    <text x="40" y="208" font-size="12" fill="#64748b">The kernel itself is ~15 ms; the UEFI firmware is the bottleneck.</text>
+    <text x="40" y="226" font-size="12" fill="#64748b">Direct boot removes this firmware cost: ~0.35 s on QEMU TCG with 4 CPUs.</text>
+  </g>
+</svg>

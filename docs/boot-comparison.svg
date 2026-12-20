@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="340" viewBox="0 0 900 340" role="img" aria-label="rustos boot-time comparison">
+  <rect width="900" height="340" fill="#ffffff"/>
+  <g font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
+    <text x="40" y="44" font-size="24" font-weight="700" fill="#0f172a">rustos boot-to-/init</text>
+    <text x="40" y="68" font-size="14" fill="#64748b">QEMU TCG, release build, measured from QEMU start (lower is better)</text>
+
+    <g font-size="15" fill="#334155">
+      <text x="40" y="118">aarch64 direct</text>
+      <text x="40" y="174">aarch64 UEFI (Limine)</text>
+      <text x="40" y="230">x86_64 UEFI (Limine)</text>
+    </g>
+
+    <rect x="240" y="98" width="520" height="26" rx="5" fill="#f1f5f9"/>
+    <rect x="240" y="154" width="520" height="26" rx="5" fill="#f1f5f9"/>
+    <rect x="240" y="210" width="520" height="26" rx="5" fill="#f1f5f9"/>
+
+    <rect x="240" y="98" width="22" height="26" rx="5" fill="#0f766e"/>
+    <rect x="240" y="154" width="507" height="26" rx="5" fill="#64748b"/>
+    <rect x="240" y="210" width="317" height="26" rx="5" fill="#64748b"/>
+
+    <text x="272" y="117" font-size="14" font-weight="700" fill="#0f766e">0.35 s</text>
+    <text x="735" y="173" font-size="14" font-weight="700" fill="#ffffff" text-anchor="end">8.0 s</text>
+    <text x="545" y="229" font-size="14" font-weight="700" fill="#ffffff" text-anchor="end">5.0 s</text>
+
+    <line x1="240" y1="258" x2="760" y2="258" stroke="#cbd5e1"/>
+    <g font-size="12" fill="#64748b">
+      <text x="240" y="276" text-anchor="middle">0</text>
+      <text x="367" y="276" text-anchor="middle">2</text>
+      <text x="494" y="276" text-anchor="middle">4</text>
+      <text x="621" y="276" text-anchor="middle">6</text>
+      <text x="747" y="276" text-anchor="middle">8 s</text>
+    </g>
+
+    <text x="40" y="306" font-size="12" fill="#64748b">aarch64 bars measure the userland selftest; x86_64 measures /init start.</text>
+    <text x="40" y="324" font-size="12" fill="#64748b">Other Rust OS projects are not timed here; no common benchmark was run.</text>
+  </g>
+</svg>
