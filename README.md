@@ -37,7 +37,7 @@ rustos is aiming for Linux ABI compatibility (run unmodified Linux binaries such
 
 ## Known limitations
 
-- **aarch64 boot time (QEMU TCG, no KVM):** the Limine UEFI path spends about 7 s in AAVMF/QEMU_EFI firmware. The `--direct` path bypasses UEFI and Limine with a small boot stub and measured about 0.3 s release on QEMU TCG (1 CPU). The Limine path remains the full-featured UEFI/SMP path.
+- **aarch64 boot time (QEMU TCG, no KVM):** the Limine UEFI path spends about 7 s in AAVMF/QEMU_EFI firmware. The `--direct` path bypasses UEFI and Limine with a small boot stub (QEMU loads the kernel ELF and initramfs next to it; the stub parses the DTB for memory/CPUs and starts 4 CPUs via PSCI) and measured about 0.35 s release on QEMU TCG. The Limine path remains the full-featured UEFI/SMP path.
 - **riscv64:** boots to `kernel: init done` only; userland, copy-on-write/fork and the full page-fault/copy-user path are not implemented.
 
 ## Repository layout
@@ -68,7 +68,7 @@ cargo xtask test
 cargo xtask run --aarch64
 cargo xtask test --aarch64
 
-# aarch64 direct boot (no UEFI/Limine, embedded kernel + initramfs, 1 CPU)
+# aarch64 direct boot (no UEFI/Limine; DTB memory/CPU discovery, 4 CPUs)
 cargo xtask run --aarch64 --direct
 cargo xtask test --aarch64 --direct
 cargo xtask test --release --aarch64 --direct

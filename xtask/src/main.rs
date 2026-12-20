@@ -236,6 +236,12 @@ fn build(release: bool, arch: Arch, direct: bool) -> Result<PathBuf> {
 
     if direct {
         let initramfs = initramfs.as_ref().unwrap();
+        let cpio = fs::read(initramfs)?;
+        let mut load = Vec::with_capacity(8 + cpio.len());
+        load.extend_from_slice(&(cpio.len() as u64).to_le_bytes());
+        load.extend_from_slice(&cpio);
+        let profile_dir = kernel.parent().unwrap();
+        fs::write(profile_dir.join("initramfs.bin"), load)?;
         let mut stub = Command::new(&cargo_bin);
         stub.current_dir(root).args([
             "build",
@@ -246,10 +252,14 @@ fn build(release: bool, arch: Arch, direct: bool) -> Result<PathBuf> {
             "aarch64-unknown-none",
             "--release",
         ]);
-        stub.env("KERNEL_ELF", fs::canonicalize(&kernel)?);
-        stub.env("INITRAMFS", fs::canonicalize(initramfs)?);
         sh(&mut stub)?;
-        return Ok(target.join("aarch64-unknown-none/release/boot-aarch64"));
+        let stub = target.join("aarch64-unknown-none/release/boot-aarch64");
+        if release {
+            return Ok(stub);
+        }
+        let result = profile_dir.join("boot-aarch64");
+        fs::copy(&stub, &result)?;
+        return Ok(result);
     }
 
     // Directory name carries the tag, so bumping LIMINE_TAG refetches.
@@ -595,7 +605,7 @@ fn qemu_direct(elf: &Path) -> Command {
         "-cpu",
         "cortex-a57",
         "-smp",
-        "1",
+        "4",
         "-m",
         "512M",
         "-nographic",
@@ -605,6 +615,17 @@ fn qemu_direct(elf: &Path) -> Command {
         "-accel",
         "tcg",
     ]);
+    let dir = elf.parent().unwrap();
+    let kernel = dir.join("kernel");
+    let initramfs = dir.join("initramfs.bin");
+    q.arg("-device").arg(format!(
+        "loader,file={},addr=0x45000000,force-raw=on",
+        kernel.display()
+    ));
+    q.arg("-device").arg(format!(
+        "loader,file={},addr=0x41000000,force-raw=on",
+        initramfs.display()
+    ));
     q.arg("-kernel").arg(elf);
     q
 }
