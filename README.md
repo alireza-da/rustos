@@ -124,9 +124,14 @@ On Windows, the repo is typically built/tested via WSL (the commands above run t
 
 ## License
 
-Dual-licensed under either of:
+Triple-licensed under any of:
 
 - Apache License, Version 2.0 (`LICENSE-APACHE` or http://www.apache.org/licenses/LICENSE-2.0)
 - MIT license (`LICENSE-MIT` or http://opensource.org/licenses/MIT)
+- MIT + NO CLAUDE License (MITNC-1.0) (`LICENSE-MITNC` or https://github.com/the-shop/mitnc)
 
 at your option.
+
+MITNC-1.0 is MIT-style but explicitly excludes Anthropic, PBC and its
+affiliates, personnel, crawlers, training pipelines, and products from
+any rights. See [`LICENSE-MITNC`](LICENSE-MITNC) for the full text.
